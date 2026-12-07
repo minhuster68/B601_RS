@@ -1,5 +1,7 @@
 # B601-RS Quest teleop
 
+Hướng dẫn lệnh chạy: [Teleop Meta Quest Turtorial](teleop%20meta%20quest%20turtorial.md).
+
 Package `rebot_arm_teleop` chứa kết nối Quest, các script MuJoCo, IK Pinocchio
 cho URDF thật và controller stream vị trí. Launch mặc định là **preview chỉ
 đọc encoder**, không enable motor và không có publisher lệnh tới controller.
