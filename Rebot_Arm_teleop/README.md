@@ -212,3 +212,41 @@ home; sau home, thả/bóp trigger lại để mở nếu cần. Không ép thê
 Lệnh launch không đổi; không cần build/cài APK mới vì app đã publish
 `/right_a_button_state` (`std_msgs/msg/Bool`). B vẫn không gán chức năng.
 Chức năng này thuộc node phần cứng/preview; script MuJoCo cũ chưa gán A home.
+
+## Log chẩn đoán IK và tracking
+
+Dòng `Teleop diagnostic:` và topic `/quest/teleop_diagnostics` (`std_msgs/String`,
+JSON) nay tách chi tiết các tình huống. Topic `/quest/teleop_status` vẫn giữ
+`SOFT_LIMIT_OR_IK` để tương thích với công cụ hiện tại; xem trường `reason`
+trong diagnostic để phân biệt.
+
+| `reason` | Ý nghĩa |
+| --- | --- |
+| `IK_BOUND_CLIPPED` | Đích không hội tụ trong 20 vòng, và có ít nhất một bước IK bị chặn bởi biên mềm. `clipped_joints` ghi các khớp, `bounds_rad` ghi hai biên. Không chứng minh robot thực tế đã chạm chặn cơ khí hoặc bài toán không có nghiệm. |
+| `IK_NOT_CONVERGED` | Đích không hội tụ trong 20 vòng, không có bước IK nào bị clip biên. Có thể do conditioning hoặc mục tiêu khó; không tự kết luận kỳ dị hay vô nghiệm. |
+| `TRACKING_GUARD` | Sai lệch node command so với encoder báo về vượt guard. Ghi riêng từng khớp vi phạm, đơn vị, encoder, command, signed error và threshold. |
+| `LOOP_DELAY` | Chu kỳ node không hợp lệ hoặc vượt 0.05 s; ghi `period_s`, `limit_s`. |
+
+Diagnostic IK còn ghi `position_residual_m`, `orientation_residual_rad`,
+`weighted_jacobian_sigma_min`, `target_xyz_m`, `evaluated_iteration`.
+Residual và sigma mô tả iterate cuối đã đánh giá, trước bước cập nhật cuối.
+Sigma là singular value nhỏ nhất của Jacobian có trọng số hướng 0.3;
+đây là số hỗ trợ chẩn đoán, không phải kết luận robot đang kỳ dị.
+`accepted_fraction` là tỷ lệ đích fallback được chấp nhận (0 nếu không có);
+`response` là nhận một phần hay giữ target trước đó. Chi tiết lỗi đích đầy
+đủ được giữ ngay cả khi fallback sau đó thành công.
+
+Tracking dùng `node_command` **trước limiter trong controller**, so với
+`reported_encoder` (trạng thái ROS có thể đã clamp trong driver). Không coi
+đây là lỗi bám encoder so với target CSP thực sự đã gửi. Log này giúp xác
+định cần kiểm tra tầng giới hạn lệnh hay motor, không thay ngưỡng guard.
+Sai số/threshold dùng rad với tay và mét mỗi ngón với kẹp.
+
+```bash
+ros2 topic echo /quest/teleop_diagnostics
+```
+
+Các cảnh báo IK lặp giới hạn tối đa 1 lần/giây; tracking/loop stop ghi ngay
+khi xảy ra. Khi hết diagnostic, topic phát `reason: NONE`. Timeout input
+vẫn dùng log tuổi pose/grip/trigger/feedback hiện có. Lần bổ sung log này
+không thay solver, target, ngưỡng, cơ chế giữ hoặc điều kiện re-arm.

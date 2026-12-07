@@ -13,6 +13,7 @@ class Kinematics:
         self.model = pin.buildModelFromUrdf(str(urdf))
         self.data = self.model.createData()
         self.frame = self.model.getFrameId('gripper_end')
+        self.last_ik_diagnostic = None
         if self.frame >= self.model.nframes:
             raise ValueError('URDF has no gripper_end')
         self.qidx, self.vidx = [], []
@@ -59,7 +60,9 @@ class Kinematics:
         lo = np.minimum(self.lower[:6] + margin, measured[:6])
         hi = np.maximum(self.upper[:6] - margin, measured[:6])
         q = measured.copy()
-        for _ in range(20):
+        self.last_ik_diagnostic = None
+        clipped = np.zeros(6, dtype=bool)
+        for iteration in range(20):
             full = self._forward(q)
             pose = self.data.oMf[self.frame]
             dp = position - pose.translation
@@ -72,7 +75,22 @@ class Kinematics:
             error = np.r_[dp, .3 * dr]
             dq = jac.T @ np.linalg.solve(jac @ jac.T + 1e-4 * np.eye(6), error)
             dq *= min(1., .06 / max(np.max(np.abs(dq)), 1e-12))
-            q[:6] = np.clip(q[:6] + dq, lo, hi)
+            proposed = q[:6] + dq
+            clipped |= (proposed < lo) | (proposed > hi)
+            q[:6] = np.clip(proposed, lo, hi)
+        # Diagnostics describe the last evaluated iterate, before the final
+        # update. They do not change convergence tolerances or the IK result.
+        self.last_ik_diagnostic = {
+            'reason': 'IK_BOUND_CLIPPED' if np.any(clipped) else 'IK_NOT_CONVERGED',
+            'evaluated_iteration': iteration + 1,
+            'position_residual_m': float(np.linalg.norm(dp)),
+            'orientation_residual_rad': float(np.linalg.norm(dr)),
+            'weighted_jacobian_sigma_min': float(np.linalg.svd(jac, compute_uv=False)[-1]),
+            'clipped_joints': [NAMES[i] for i in np.flatnonzero(clipped)],
+            'bounds_rad': {NAMES[i]: [float(lo[i]), float(hi[i])]
+                           for i in np.flatnonzero(clipped)},
+            'target_xyz_m': np.asarray(position, float).tolist(),
+        }
         return None
 
 
@@ -104,6 +122,7 @@ class TeleopPolicy:
         self.home_at = -np.inf
         self.home_gripper_hold = False
         self.home_gripper_closed = False
+        self.diagnostic = None
 
     def feedback(self, values, now):
         q = np.asarray(values, float)
@@ -229,9 +248,12 @@ class TeleopPolicy:
         return target, rotation
 
     def tick(self, now, dt):
+        self.diagnostic = None
         if self.command is None:
             self.status = 'WAIT_FEEDBACK'; return None
         if not np.isfinite(dt) or not 0 < dt <= .05:
+            self.diagnostic = {'reason': 'LOOP_DELAY',
+                               'period_s': float(dt) if np.isfinite(dt) else None, 'limit_s': .05}
             self._disconnect('LOOP_DELAY'); return self.command.copy()
         if self.home_active and now - self.home_at > self.timeout:
             self._disconnect('STALE_HOME_BUTTON'); return self.command.copy()
@@ -241,6 +263,20 @@ class TeleopPolicy:
             self.status = 'RELEASE_GRIP_TO_ARM'; return self.command.copy()
         self.frozen = False
         if self.live and np.any(np.abs(self.command - self.measured) > .5 * self.kin.tracking):
+            # Capture BEFORE _disconnect replaces the requested hold positions.
+            error = self.command - self.measured
+            violated = np.flatnonzero(np.abs(error) > .5 * self.kin.tracking)
+            self.diagnostic = {
+                'reason': 'TRACKING_GUARD',
+                'comparison': 'node_command_minus_reported_encoder_before_controller_limiter',
+                'joints': [{'joint': NAMES[i], 'unit': 'rad' if i < 6 else 'm_per_finger',
+                            'node_command': float(self.command[i]),
+                            'reported_encoder': float(self.measured[i]),
+                            'signed_error': float(error[i]),
+                            'guard_threshold': float(.5 * self.kin.tracking[i]),
+                            'driver_tracking_threshold': float(self.kin.tracking[i])}
+                           for i in violated],
+            }
             self._disconnect('TRACKING_GUARD'); return self.command.copy()
         desired = self.command.copy()
         self.status = 'HOLD'
@@ -251,6 +287,10 @@ class TeleopPolicy:
             target, target_rotation = self.requested_pose()
             solved = self.kin.solve(target, target_rotation, self.measured, self.margin)
             if solved is None:
+                # Preserve the full-goal failure; fallback solve() calls can
+                # succeed or fail for another reason and overwrite its record.
+                self.diagnostic = dict(self.kin.last_ik_diagnostic)
+                self.diagnostic['accepted_fraction'] = 0.
                 self.status = 'SOFT_LIMIT_OR_IK'
                 base, base_rotation = self.kin.fk(self.command)
                 for fraction in [.5, .25, .125, .0625]:
@@ -260,7 +300,10 @@ class TeleopPolicy:
                     solved = self.kin.solve(base + fraction * (target - base), partial_rotation,
                                             self.measured, self.margin)
                     if solved is not None:
+                        self.diagnostic['accepted_fraction'] = fraction
                         break
+                self.diagnostic['response'] = ('partial_target' if solved is not None
+                                               else 'hold_previous_target')
             else:
                 self.status = 'TELEOP_6D' if self.rotation_mode == 'rpy' else 'TELEOP_XYZ'
             if solved is not None:

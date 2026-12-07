@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """ROS integration in isolated domains with mock hardware only; no SocketCAN."""
 import os
+import json
 from pathlib import Path
 import re
 import signal
@@ -32,6 +33,8 @@ def run(mode, domain, rotation='fixed'):
     rclpy.init(); node = rclpy.create_node('mock_quest_test')
     actual, target, statuses = {}, {}, []
     target_poses = []
+    diagnostics = []
+    node.create_subscription(String, '/quest/teleop_diagnostics', lambda m: diagnostics.append(json.loads(m.data)), 10)
     node.create_subscription(PoseStamped, '/quest/target_pose', lambda m: target_poses.append(m), 10)
     tf_buffer = Buffer()
     tf_listener = TransformListener(tf_buffer, node)
@@ -88,6 +91,12 @@ def run(mode, domain, rotation='fixed'):
             if mode == 'control':
                 np.testing.assert_allclose(vector(actual)[:6], vector(target)[:6], atol=.003)
             assert np.linalg.norm(np.array([after.position.x-before.position.x,after.position.y-before.position.y,after.position.z-before.position.z])) < .003
+        if mode == 'preview':
+            pump(.3, hand=-10., pressed=True, opened=True)
+            failures = [d for d in diagnostics if d.get('reason') in ('IK_BOUND_CLIPPED','IK_NOT_CONVERGED')]
+            assert failures, diagnostics[-10:]
+            assert 'accepted_fraction' in failures[-1]
+            assert 'position_residual_m' in failures[-1]
         pump(.8,publish=False)
         assert statuses[-1]=='STALE_INPUT',statuses[-10:]
         stopped=vector(actual).copy()

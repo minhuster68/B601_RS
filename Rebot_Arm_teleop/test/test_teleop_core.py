@@ -357,3 +357,79 @@ def test_home_waits_for_gripper_and_cancel_freezes_partial_closure(kin):
         q = t.tick(stamp, .02)
     np.testing.assert_allclose(q, frozen)
     assert not t.home_gripper_closed and t.home_gripper_hold
+
+
+def test_ik_diagnostic_separates_bound_clipping_from_iteration_exhaustion(kin, monkeypatch):
+    import pinocchio as pin
+    q = measured(); q[0] = kin.upper[0] - .04
+    outside = q.copy(); outside[0] = kin.upper[0]
+    p, r = kin.fk(outside)
+    assert kin.solve(p, r, q) is None
+    detail = kin.last_ik_diagnostic
+    assert detail['reason'] == 'IK_BOUND_CLIPPED'
+    assert 'joint1' in detail['clipped_joints']
+    assert detail['evaluated_iteration'] == 20
+    assert detail['position_residual_m'] > 0
+    assert detail['weighted_jacobian_sigma_min'] >= 0
+    # Stalled numerical iteration inside all bounds is not labelled a limit.
+    q = measured(); p, r = kin.fk(q)
+    monkeypatch.setattr(np.linalg, 'solve', lambda a, b: np.zeros_like(b))
+    assert kin.solve(p + [.01,0,0], r, q) is None
+    detail = kin.last_ik_diagnostic
+    assert detail['reason'] == 'IK_NOT_CONVERGED'
+    assert detail['clipped_joints'] == []
+    np.testing.assert_allclose(detail['position_residual_m'], .01)
+    assert kin.solve(p, r, q) is not None
+    assert kin.last_ik_diagnostic is None  # No stale failure after success.
+
+
+def test_tracking_diagnostic_records_joint_and_pre_hold_values(kin):
+    t=TeleopPolicy(kin, live=True); q=measured();feed(t,q,0.)
+    t.command[3] += .08
+    t.command[6] += .003
+    result=t.tick(.02,.02)
+    assert t.status == 'TRACKING_GUARD'
+    np.testing.assert_allclose(result,q)
+    detail=t.diagnostic
+    assert detail['reason']=='TRACKING_GUARD'
+    assert 'before_controller_limiter' in detail['comparison']
+    arm, finger = detail['joints']
+    assert arm['joint']=='joint4' and arm['unit']=='rad'
+    np.testing.assert_allclose(arm['signed_error'], .08)
+    np.testing.assert_allclose(arm['guard_threshold'], .075)
+    assert arm['node_command'] != result[3]
+    assert finger['joint']=='gripper_joint1' and finger['unit']=='m_per_finger'
+    np.testing.assert_allclose(finger['signed_error'], .003)
+    assert not t.active and t.need_release
+    t.tick(.04,.02)
+    assert t.diagnostic is None
+
+
+def test_ik_detail_keeps_full_goal_failure_when_partial_goal_succeeds(kin, monkeypatch):
+    t=TeleopPolicy(kin);q=measured();feed(t,q,0.);feed(t,q,.02,grip=True)
+    original={'reason':'IK_NOT_CONVERGED','position_residual_m':.123}
+    calls=[]
+    def solve(*args):
+        calls.append(args)
+        if len(calls)==1:
+            kin.last_ik_diagnostic=original.copy()
+            return None
+        kin.last_ik_diagnostic=None
+        return q.copy()
+    monkeypatch.setattr(kin,'solve',solve)
+    t.tick(.02,.02)
+    assert t.status=='SOFT_LIMIT_OR_IK'
+    assert t.diagnostic['reason']=='IK_NOT_CONVERGED'
+    assert t.diagnostic['position_residual_m']==.123
+    assert t.diagnostic['accepted_fraction']==.5
+    assert t.diagnostic['response']=='partial_target'
+    assert t.active and not t.need_release  # IK warning alone does not disarm.
+
+
+def test_loop_delay_diagnostic_can_be_serialized_when_period_invalid(kin):
+    import json
+    t=TeleopPolicy(kin);feed(t,measured(),0.)
+    t.tick(.02,float('nan'))
+    assert t.diagnostic['reason']=='LOOP_DELAY'
+    assert t.diagnostic['period_s'] is None
+    json.dumps(t.diagnostic,allow_nan=False)

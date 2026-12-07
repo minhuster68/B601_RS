@@ -2,6 +2,7 @@
 """Quest XYZ/6D teleop using real encoder feedback; command publication off by default."""
 import time
 import signal
+import json
 from pathlib import Path
 
 import numpy as np
@@ -52,11 +53,14 @@ class QuestHardware(Node):
         self.preview = self.create_publisher(JointState, '/quest/target_joint_states', 1)
         self.target = self.create_publisher(PoseStamped, '/quest/target_pose', 1)
         self.status_pub = self.create_publisher(String, '/quest/teleop_status', 1)
+        self.diagnostic_pub = self.create_publisher(String, '/quest/teleop_diagnostics', 10)
         self.command_pub = (self.create_publisher(TeleopCommand, '/quest_joint_controller/commands', 1)
                             if self.live else None)
         self.last = time.monotonic()
         self.last_status = None
         self.last_input_warning = -float('inf')
+        self.last_diagnostic_warning = -float('inf')
+        self.previous_diagnostic_reason = None
         self.create_timer(1 / self.rate, self.update)
         self.get_logger().info('CONTROL publication enabled. Rotation: ' + rotation_mode if self.live else
                                'PREVIEW ONLY: no motor command publisher. Release grip once, then hold to teleop. Rotation: ' + rotation_mode)
@@ -99,6 +103,19 @@ class QuestHardware(Node):
         now = time.monotonic()
         q = self.policy.tick(now, now - self.last)
         self.last = now
+        detail = self.policy.diagnostic
+        reason = detail['reason'] if detail else None
+        # Tracking/loop stops are always logged, even after a recent IK warning.
+        # Repeated IK warnings are capped at 1 Hz, including alternating reasons.
+        if detail and (reason in ('TRACKING_GUARD', 'LOOP_DELAY') or
+                       now - self.last_diagnostic_warning >= 1.):
+            payload = json.dumps({'state': self.policy.status, **detail}, allow_nan=False)
+            self.get_logger().warning('Teleop diagnostic: ' + payload)
+            self.diagnostic_pub.publish(String(data=payload))
+            self.last_diagnostic_warning = now
+        elif detail is None and self.previous_diagnostic_reason is not None:
+            self.diagnostic_pub.publish(String(data=json.dumps({'state': self.policy.status, 'reason': 'NONE'})))
+        self.previous_diagnostic_reason = reason
         if self.policy.status != self.last_status:
             self.get_logger().info('Teleop state: ' + self.policy.status)
             self.last_status = self.policy.status
