@@ -11,7 +11,7 @@ import yaml
 PACKAGE = Path(__file__).resolve().parents[1]
 MOVEIT = PACKAGE.parent / "Rebot_Arm_moveit"
 DESCRIPTION = PACKAGE.parent / "Rebot_Arm_description" / "RS_description"
-LOADER = runpy.run_path(str(PACKAGE / "launch" / "hardware.launch.py"))
+LOADER = runpy.run_path(str(PACKAGE / "tools" / "hardware_description.py"))
 
 
 @pytest.fixture
@@ -33,7 +33,7 @@ def config():
 
 
 def build(description, configuration, monitor):
-    return ET.fromstring(LOADER["_build_description"](description, MOVEIT, configuration, monitor))
+    return ET.fromstring(LOADER["_build_description"](description, configuration, monitor))
 
 
 def test_config_allows_monitoring_but_blocks_control_until_confirmed(description):

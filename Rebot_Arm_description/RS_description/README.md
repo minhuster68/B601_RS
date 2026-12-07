@@ -102,3 +102,7 @@ urdf_path = Path("Rebot_Arm_description/RS_description/urdf/ReBot_Arm_RS.urdf")
 The complete model and scene XML files are in [`mjcf/`](mjcf/). Copy this entire arm directory to preserve relative mesh references. See the parent [MuJoCo instructions](../README.md#mujoco) for model selection, loading and validation. Source commits and hashes are in [`../source.json`](../source.json). Existing DigitalTwin runtime projects are unchanged.
 
 The RS runtime source identifies `LAN-GER/reBot-B601-RS-for-mujoco_sim` revision `1249cb6efdf393ba636056fc41df30dc6ba389aa` as its original model source and records that no upstream LICENSE file existed at that revision. The archived files retain this provenance. Camera asset attribution and license texts are in [`mjcf/THIRD_PARTY_MODELS.md`](mjcf/THIRD_PARTY_MODELS.md) and [`mjcf/licenses/`](mjcf/licenses/).
+
+## Quest teleop
+
+Quest/MuJoCo và teleop encoder đã chuyển sang [Rebot_Arm_teleop](../../Rebot_Arm_teleop/README.md).

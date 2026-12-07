@@ -106,3 +106,45 @@ Khi dừng phiên GUI bằng Ctrl+C, bộ thư viện kiểm thử gặp lỗi c
 `move_group`, và RViz cần launch cưỡng chế kết thúc sau timeout. Lỗi được
 quan sát lúc thoát; các bước lập kế hoạch/thực thi phía trên đã hoàn tất.
 Cần kiểm tra lại việc thoát sau khi cài MoveIt hệ thống bằng lệnh ở đầu tài liệu.
+
+## Phân biệt log khởi động với lỗi Plan/Execute
+
+Kiểm tra ngày 2026-11-20 trên bộ ROS Humble/MoveIt đang cài tại `/opt/ros/humble`:
+3 kiểm tra cấu hình qua; smoke test chạy trong ROS domain riêng đã Plan,
+Execute và xác nhận phản hồi khớp cho đủ `arm/ready`, `arm/home`,
+`gripper/open`, `gripper/closed`.
+
+Các dòng sau có thể xuất hiện trong demo hiện tại:
+
+| Log | Ý nghĩa trong demo |
+| --- | --- |
+| `No 3D sensor plugin(s) defined for octomap updates` | Chưa cấu hình camera 3D cập nhật bản đồ môi trường; các mục tiêu smoke test vẫn chạy được. |
+| `Action server: /recognize_objects not available` | Chưa chạy server nhận diện vật thể; không cần cho thao tác chọn đích arm/gripper. |
+| Link `__rviz_visual_...` có visual nhưng không có collision | Link phụ tách vật liệu để RViz hiển thị màu; collision của link cơ khí gốc vẫn được giữ. |
+| `Could not enable FIFO RT scheduling` | Tiến trình chưa được cấp quyền realtime; trong lần kiểm tra mock, quỹ đạo vẫn thực thi được. |
+
+Khi thấy `You can start planning now!` và ba controller active, thử trong RViz:
+chọn group `arm`, Start State `current`, Goal State `ready` hoặc `home`, rồi
+**Plan & Execute**. Với kẹp chọn group `gripper`, đích `open`/`closed`.
+`demo.launch.py` dùng mock hardware, chỉ cập nhật mô hình ROS/RViz; không nối
+vào vòng vật lý MuJoCo của `quest_target.py` và không điều khiển robot thật.
+
+Lỗi còn tái hiện được: sau khi smoke test hoàn tất, Ctrl+C dừng launch khiến
+`move_group` crash khi hủy node/callback group (`exit code -11`). Đây là lỗi
+lúc thoát của bộ runtime hiện tại; chưa xác định nguyên nhân gốc hoặc sửa được.
+Nếu Plan/Execute thất bại trong lúc đang chạy, cần giữ log từ thời điểm bấm
+nút đến khi thất bại, vì log khởi động trên chưa thể hiện lỗi đó.
+
+## Launch phần cứng thật
+
+Launch đã chuyển từ package hardware sang package MoveIt:
+
+```bash
+ros2 launch rebot_arm_moveit hardware.launch.py mode:=monitor
+# Enable motor thật và cho phép Execute:
+# ros2 launch rebot_arm_moveit hardware.launch.py mode:=control
+```
+
+Config motor vẫn ở `Rebot_Arm_hardware/config/motors.yaml`. Xem README
+hardware để chuẩn bị CAN/calibration. Quest teleop nằm riêng trong
+`Rebot_Arm_teleop`, không cần khởi động MoveIt.

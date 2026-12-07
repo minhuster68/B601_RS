@@ -6,7 +6,10 @@ Package `rebot_arm_rs_hardware` dùng `can0` qua Linux SocketCAN. Ba lớp:
 - `robstride_protocol`: codec protocol private CAN mở rộng của RobStride.
 - `rs_system`: plugin `ros2_control`, đọc encoder, điều khiển CSP và xử lý mimic.
 
-Các chế độ:
+Launch ứng dụng đã chuyển sang package `rebot_arm_moveit`; driver không phụ thuộc
+MoveIt. Teleop Quest/preview encoder nằm trong `rebot_arm_teleop`.
+
+Các chế độ của launch MoveIt:
 
 | Launch | Hoạt động |
 | --- | --- |
@@ -23,9 +26,10 @@ colcon build --symlink-install --packages-up-to rebot_arm_rs_hardware
 source install/setup.bash
 ```
 
-Các dependency phần cứng gồm `hardware_interface`, `pluginlib`, `rclcpp`,
-`controller_manager`, `joint_state_broadcaster`, `joint_trajectory_controller`.
-Để mở MoveIt cần cài MoveIt 2 như hướng dẫn trong `Rebot_Arm_moveit/README.md`.
+Driver cần `hardware_interface`, `pluginlib`, `rclcpp`. Các controller và
+ứng dụng launch thuộc dependency của MoveIt hoặc teleop.
+Để mở MoveIt, build `--packages-up-to rebot_arm_moveit`; để chạy Quest preview,
+build `--packages-up-to rebot_arm_teleop`. Xem README của hai package này.
 
 ## Cấu hình motor
 
@@ -158,13 +162,13 @@ Dừng launch demo mock trước để tránh nhiều nguồn joint states/contr
 Sau khi điền file motor:
 
 ```bash
-ros2 launch rebot_arm_rs_hardware hardware.launch.py mode:=monitor
+ros2 launch rebot_arm_moveit hardware.launch.py mode:=monitor
 
 # Chỉ kiểm tra encoder/RViz, chưa cần chạy MoveIt
-ros2 launch rebot_arm_rs_hardware hardware.launch.py mode:=monitor moveit:=false
+ros2 launch rebot_arm_moveit hardware.launch.py mode:=monitor moveit:=false
 
 # Dùng file cấu hình riêng
-ros2 launch rebot_arm_rs_hardware hardware.launch.py motors_file:=/absolute/path/motors.yaml
+ros2 launch rebot_arm_moveit hardware.launch.py motors_file:=/absolute/path/motors.yaml
 ```
 
 Chế độ monitor vẫn cần mapping/chiều quay/offset để hiển thị đúng; nó không
@@ -173,7 +177,7 @@ Chế độ monitor vẫn cần mapping/chiều quay/offset để hiển thị �
 ## Điều khiển qua MoveIt
 
 ```bash
-ros2 launch rebot_arm_rs_hardware hardware.launch.py mode:=control motors_file:=/absolute/path/motors.yaml
+ros2 launch rebot_arm_moveit hardware.launch.py mode:=control motors_file:=/absolute/path/motors.yaml
 ```
 
 Chế độ này thực sự enable motor và cho phép **Plan & Execute**. Trạng thái
@@ -230,3 +234,39 @@ Không chạy script trực tiếp trên bus thật. Script từ chối nếu v�
 vcan qua cả 4 mục tiêu Plan & Execute sau bản sửa TX và chu kỳ khởi động,
 mimic, đọc kiểm tra CSP/watchdog và stop các motor giả khi tắt. Đây vẫn là
 kiểm thử với motor giả, chưa xác minh trên motor RS thực tế.
+
+### Monitor: lỗi CAN và MoveIt khởi tạo (2026-11-20)
+
+Nếu configure báo `SocketCAN TX did not recover within 5 ms: No buffer space
+available`, driver chưa đọc đủ encoder; cảnh báo URDF từ controller manager
+sau đó là hệ quả configure thất bại, không chứng minh file URDF sai.
+Dừng launch và kiểm tra nguồn motor, dây CAN, mass, termination, bitrate và
+bus có motor phản hồi. `ip -details -statistics link show can0` chỉ kiểm tra
+trạng thái/counter; interface UP không đảm bảo motor đang trả lời.
+Không tăng timeout hoặc hàng đợi chỉ để bỏ qua lỗi bus.
+
+Monitor trước đây bỏ cả cấu hình MoveIt controller manager, khiến Humble có
+thể crash trong `TrajectoryExecutionManager::initialize`. Launch nay vẫn nạp
+plugin controller manager và mapping action, nhưng
+`allow_trajectory_execution=false`, và chỉ spawn joint_state_broadcaster.
+Bản sửa đã kiểm tra MoveIt khởi tạo trong domain riêng với tên interface giả,
+không truy cập CAN thật. Nó không sửa lỗi kết nối bus vật lý.
+
+### Log phân biệt tracking và vượt giới hạn
+
+Lỗi tracking nay ghi `motor`, `joint`, `raw_joint`, `reported_joint`,
+`last_sent`, `requested`, `error`, `max_tracking_error`, `lower`, `upper`
+và `motor_radians_per_joint_unit`. `error = raw_joint - last_sent`; các vị trí
+và sai lệch dùng rad khớp tay hoặc mét một ngón kẹp. `last_sent` là target đã
+qua giới hạn tốc độ, còn `requested` là lệnh controller yêu cầu.
+
+- `Joint tracking error exceeded`: sai lệch encoder thô so với target đã gửi.
+- `Joint position limit exceeded`: trạng thái khớp ngoài khoảng cấu hình.
+- `position exceeds limit tolerance`: encoder thô vượt biên quá dung sai.
+- `Invalid/non-finite/out-of-range joint command`: lệnh không hợp lệ; ghi tên
+  khớp, motor, giá trị yêu cầu và hai biên.
+
+Các bảo vệ này vẫn chốt lỗi và stop motor như trước. Chạm giới hạn mềm của
+teleop mô phỏng không phát lỗi phần cứng. Cầu nối Quest và giới hạn mềm lệnh nằm trong `rebot_arm_teleop`;
+MoveIt/driver vẫn không thay đổi cách xử lý khi người dùng đẩy lệch khớp
+đang giữ điện. Chế độ control teleop mới chưa được xác minh trên motor thật.

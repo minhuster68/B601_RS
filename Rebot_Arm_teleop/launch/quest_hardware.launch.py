@@ -1,0 +1,115 @@
+"""Encoder-based Quest teleop. Default preview has NO command interfaces."""
+from pathlib import Path
+import runpy
+import xml.etree.ElementTree as ET
+
+from ament_index_python.packages import get_package_share_directory
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, LogInfo, OpaqueFunction
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+import yaml
+
+
+def _setup(context):
+    def value(name):
+        return LaunchConfiguration(name).perform(context)
+    share = Path(get_package_share_directory('rebot_arm_teleop'))
+    hardware = Path(get_package_share_directory('rebot_arm_rs_hardware'))
+    description = Path(get_package_share_directory('rebot_arm_rs_description'))
+    motors_file = str(Path(value('motors_file')).expanduser())
+    motors = yaml.safe_load(Path(motors_file).read_text())
+    tuning = yaml.safe_load((share / 'config/teleop.yaml').read_text())
+    preview = value('mode') == 'preview'
+    rotation = value('rotation')
+    mock = value('mock') == 'true'
+    builder = runpy.run_path(str(hardware / 'tools/hardware_description.py'))
+    xml = builder['_build_description'](description, motors, preview)
+    root = ET.fromstring(xml)
+    controls = root.find('ros2_control')
+    if mock:
+        controls.find('hardware/plugin').text = 'mock_components/GenericSystem'
+        for joint in controls.findall('joint'):
+            if joint.find("param[@name='mimic']") is not None:
+                continue
+            initial = {'joint2': 1., 'joint3': 1.2}.get(joint.get('name'), 0.)
+            state = joint.find("state_interface[@name='position']")
+            ET.SubElement(state, 'param', {'name': 'initial_value'}).text = str(initial)
+    robot = {'robot_description': ET.tostring(root, encoding='unicode')}
+    controller_config = {
+        'update_rate': 100,
+        'joint_state_broadcaster': {'type': 'joint_state_broadcaster/JointStateBroadcaster'},
+        'quest_joint_controller': {'type': 'rebot_arm_teleop/PositionStreamController'},
+    }
+    actions = [
+        LogInfo(msg=('MOCK TEST' if mock else 'REAL ENCODER') +
+                (': PREVIEW ONLY, no motor command interfaces' if preview else ': CONTROL, motors will be enabled')),
+        Node(package='robot_state_publisher', executable='robot_state_publisher', parameters=[robot]),
+    ]
+    # Controller-specific parameters must also reach the controller's ROS node.
+    from tempfile import NamedTemporaryFile
+    names = [f'joint{i}' for i in range(1, 7)] + ['gripper_joint1']
+    lower, upper, velocity = [], [], []
+    for name in names:
+        joint = controls.find(f"joint[@name='{name}']")
+        def number(key):
+            return float(joint.find(f"param[@name='{key}']").text)
+        lower.append(number('position_min')); upper.append(number('position_max'))
+        velocity.append(number('max_velocity'))
+    settings = {
+        'controller_manager': {'ros__parameters': controller_config},
+        'quest_joint_controller': {'ros__parameters': {
+            'joints': names, 'lower': lower, 'upper': upper, 'max_velocity': velocity,
+            'max_acceleration': [tuning['acceleration_rad_s2']] * 6 + [tuning['gripper_acceleration_m_s2']],
+            'command_timeout_s': tuning['command_timeout_s'],
+        }},
+    }
+    # Clean up the generated file at launch shutdown.
+    temporary = NamedTemporaryFile(mode='w', prefix='b601-quest-controllers-', suffix='.yaml', delete=False)
+    yaml.safe_dump(settings, temporary); temporary.close()
+    from launch.actions import RegisterEventHandler, OpaqueFunction as Cleanup
+    from launch.event_handlers import OnShutdown
+    actions.append(Node(package='controller_manager', executable='ros2_control_node', output='screen',
+        parameters=[temporary.name], remappings=[('~/robot_description', '/robot_description')]))
+    actions.append(RegisterEventHandler(OnShutdown(on_shutdown=[Cleanup(
+        function=lambda _: Path(temporary.name).unlink(missing_ok=True))])))
+    controllers = ['joint_state_broadcaster'] + ([] if preview else ['quest_joint_controller'])
+    actions.append(Node(package='controller_manager', executable='spawner', output='screen',
+        arguments=controllers + ['--controller-manager', '/controller_manager', '--controller-manager-timeout', '60']))
+    if value('endpoint') == 'true':
+        actions.append(Node(package='ros_tcp_endpoint', executable='default_server_endpoint', output='screen',
+                            parameters=[{'ROS_IP': '0.0.0.0', 'ROS_TCP_PORT': 10000}]))
+    actions.append(Node(package='rebot_arm_teleop', executable='quest_hardware.py', output='screen',
+        parameters=[{**{k: v for k, v in tuning.items() if k != 'command_timeout_s'},
+                     'motors_file': motors_file, 'publish_commands': not preview,
+                     'rotation_mode': rotation}]))
+    # A second robot model is a visualization only, with a separate description,
+    # joint_states topic and TF prefix. It cannot write to ros2_control.
+    root.remove(controls)
+    actions.extend([
+        Node(package='robot_state_publisher', executable='robot_state_publisher', namespace='target',
+             parameters=[{'robot_description': ET.tostring(root, encoding='unicode'), 'frame_prefix': 'target/'}],
+             remappings=[('joint_states', '/quest/target_joint_states')]),
+        Node(package='tf2_ros', executable='static_transform_publisher',
+             arguments=['--x', '0', '--y', '0', '--z', '0', '--roll', '0', '--pitch', '0', '--yaw', '0',
+                        '--frame-id', 'world', '--child-frame-id', 'target/world']),
+    ])
+    if value('rviz') == 'true':
+        actions.append(Node(package='rviz2', executable='rviz2', name='quest_preview_rviz',
+                            arguments=['-d', str(share / 'config/quest_preview.rviz')]))
+    return actions
+
+
+def generate_launch_description():
+    hardware = Path(get_package_share_directory('rebot_arm_rs_hardware'))
+    return LaunchDescription([
+        DeclareLaunchArgument('mode', default_value='preview', choices=['preview', 'control']),
+        DeclareLaunchArgument('rotation', default_value='fixed', choices=['fixed', 'rpy'],
+                              description='fixed: XYZ; rpy: XYZ + relative orientation'),
+        DeclareLaunchArgument('motors_file', default_value=str(hardware / 'config/motors.yaml')),
+        DeclareLaunchArgument('endpoint', default_value='true', choices=['true', 'false']),
+        DeclareLaunchArgument('rviz', default_value='true', choices=['true', 'false']),
+        DeclareLaunchArgument('mock', default_value='false', choices=['true', 'false'],
+                              description='Use mock hardware for software tests, never opens SocketCAN'),
+        OpaqueFunction(function=_setup),
+    ])

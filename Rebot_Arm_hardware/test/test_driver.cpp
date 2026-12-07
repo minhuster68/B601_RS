@@ -418,11 +418,21 @@ TEST(Driver, BoundedFeedbackDoesNotHideRawTrackingErrorOrAllowOutOfRangeCommands
     ASSERT_EQ(system.on_activate(rclcpp_lifecycle::State{}), Callback::SUCCESS);
     EXPECT_DOUBLE_EQ(system.export_state_interfaces()[0].get_value(), 0);
     system.fake->sent.clear();
+    testing::internal::CaptureStderr();
     if (invalid_command) {
       system.export_command_interfaces()[0].set_value(-0.001);
       EXPECT_EQ(system.write(rclcpp::Time{}, rclcpp::Duration::from_seconds(0.01)), Return::ERROR);
     } else {
       EXPECT_EQ(system.read(rclcpp::Time{}, rclcpp::Duration::from_seconds(0.01)), Return::ERROR);
+    }
+    const auto diagnostic = testing::internal::GetCapturedStderr();
+    EXPECT_NE(diagnostic.find("motor=1 joint=joint1"), std::string::npos);
+    EXPECT_NE(diagnostic.find("lower="), std::string::npos);
+    if (!invalid_command) {
+      EXPECT_NE(diagnostic.find("Joint tracking error exceeded"), std::string::npos);
+      EXPECT_NE(diagnostic.find("raw_joint="), std::string::npos);
+      EXPECT_NE(diagnostic.find("last_sent="), std::string::npos);
+      EXPECT_NE(diagnostic.find("max_tracking_error="), std::string::npos);
     }
     EXPECT_FALSE(system.fake->motors[1].running);
     for (const auto & frame : system.fake->sent) {EXPECT_TRUE(is_type(frame, 4));}

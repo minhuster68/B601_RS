@@ -1,10 +1,16 @@
 ## ROS 2 B601-RS local visualization
 
+Quest 3 Wi-Fi TCP endpoint is included in `third_party/ROS-TCP-Endpoint`.
+See [Quest connection and target preview](Rebot_Arm_teleop/README.md)
+to build and launch it directly from this workspace.
+
 MoveIt 2 planning and mock trajectory execution are available in
 [`Rebot_Arm_moveit/`](Rebot_Arm_moveit/README.md) (`rebot_arm_moveit`).
 
 Real RS encoder monitoring and CSP control through SocketCAN are in
 [`Rebot_Arm_hardware/`](Rebot_Arm_hardware/README.md) (`rebot_arm_rs_hardware`).
+Hardware launch now belongs to `rebot_arm_moveit`; Quest/IK preview belongs to
+[`rebot_arm_teleop`](Rebot_Arm_teleop/README.md).
 Fill the actual motor IDs and calibration first; hardware launch defaults to
 read-only monitoring, and `can_probe --scan` can query unknown IDs without
 enabling motors.

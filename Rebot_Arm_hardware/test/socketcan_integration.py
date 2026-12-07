@@ -109,7 +109,7 @@ def shutdown_launch():
 def launch(mode, moveit):
     global process, log
     log = (out/f'vcan_{mode}.log').open('w')
-    command = ['ros2', 'launch', 'rebot_arm_rs_hardware', 'hardware.launch.py', f'motors_file:={config_path}',
+    command = ['ros2', 'launch', 'rebot_arm_moveit', 'hardware.launch.py', f'motors_file:={config_path}',
                f'mode:={mode}', f'moveit:={str(moveit).lower()}', 'rviz:=false']
     process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     positions.clear()

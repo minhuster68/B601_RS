@@ -8,6 +8,8 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <sstream>
+#include <iomanip>
 #include <stdexcept>
 #include <thread>
 
@@ -240,7 +242,9 @@ void RSSystem::receive()
             excess_rad > position_limit_tolerance_rad_ + rounding_rad)
           {
             throw std::runtime_error("Motor " + std::to_string(motor.id) +
+              " joint=" + info_.joints[motor.joint].name +
               " position exceeds limit tolerance: raw_joint=" + std::to_string(raw_position) +
+              ", lower=" + std::to_string(motor.lower) + ", upper=" + std::to_string(motor.upper) +
               ", excess_motor_rad=" + std::to_string(excess_rad) +
               ", tolerance_rad=" + std::to_string(position_limit_tolerance_rad_));
           }
@@ -455,10 +459,20 @@ hardware_interface::return_type RSSystem::read(const rclcpp::Time &, const rclcp
     if (!fresh()) {throw std::runtime_error("Motor position/velocity feedback is stale");}
     if (active_ && !read_only_) {
       for (const auto & motor : motors_) {
-        if (positions_[motor.joint] < motor.lower || positions_[motor.joint] > motor.upper ||
-          std::abs(motor.to_joint(motor.motor_position) - motor.last_sent) > motor.tracking_error)
+        const double raw = motor.to_joint(motor.motor_position);
+        const bool outside = positions_[motor.joint] < motor.lower || positions_[motor.joint] > motor.upper;
+        if (outside || std::abs(raw - motor.last_sent) > motor.tracking_error)
         {
-          throw std::runtime_error("Joint tracking error or position limit exceeded");
+          std::ostringstream detail;
+          detail << std::fixed << std::setprecision(9)
+                 << (outside ? "Joint position limit exceeded" : "Joint tracking error exceeded")
+                 << ": motor=" << unsigned(motor.id) << " joint=" << info_.joints[motor.joint].name
+                 << " raw_joint=" << raw << " reported_joint=" << positions_[motor.joint]
+                 << " last_sent=" << motor.last_sent << " requested=" << commands_[motor.joint]
+                 << " error=" << (raw - motor.last_sent) << " max_tracking_error=" << motor.tracking_error
+                 << " lower=" << motor.lower << " upper=" << motor.upper
+                 << " motor_radians_per_joint_unit=" << motor.scale;
+          throw std::runtime_error(detail.str());
         }
       }
     }
@@ -498,7 +512,12 @@ hardware_interface::return_type RSSystem::write(
     for (const auto & motor : motors_) {
       const double command = commands_[motor.joint];
       if (!std::isfinite(command) || command < motor.lower || command > motor.upper) {
-        throw std::runtime_error("Invalid/non-finite/out-of-range joint command");
+        std::ostringstream detail;
+        detail << std::fixed << std::setprecision(9)
+               << "Invalid/non-finite/out-of-range joint command: motor=" << unsigned(motor.id)
+               << " joint=" << info_.joints[motor.joint].name << " requested=" << command
+               << " lower=" << motor.lower << " upper=" << motor.upper;
+        throw std::runtime_error(detail.str());
       }
     }
     for (auto & motor : motors_) {
