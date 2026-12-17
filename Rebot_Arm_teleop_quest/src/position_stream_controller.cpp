@@ -2,14 +2,14 @@
 #include <controller_interface/controller_interface.hpp>
 #include <pluginlib/class_list_macros.hpp>
 #include <realtime_tools/realtime_buffer.hpp>
-#include "rebot_arm_teleop/msg/teleop_command.hpp"
+#include "rebot_arm_teleop_quest/msg/teleop_command.hpp"
 #include <array>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <functional>
 
-namespace rebot_arm_teleop {
+namespace rebot_arm_teleop_quest {
 class PositionStreamController : public controller_interface::ControllerInterface {
   using Clock = std::chrono::steady_clock;
   struct Packet { std::array<double, 7> q{}; Clock::time_point received{}; bool valid{false}; bool hold_arm{true}, hold_gripper{true}; };
@@ -18,7 +18,7 @@ class PositionStreamController : public controller_interface::ControllerInterfac
   std::array<double, 7> held_{}, speed_{};
   std::array<size_t, 7> commands_{}, states_{};
   realtime_tools::RealtimeBuffer<Packet> buffer_;
-  rclcpp::Subscription<rebot_arm_teleop::msg::TeleopCommand>::SharedPtr sub_;
+  rclcpp::Subscription<rebot_arm_teleop_quest::msg::TeleopCommand>::SharedPtr sub_;
   Clock::time_point activated_{};
   double timeout_{.1};
   bool holding_{true}, hold_arm_{true}, hold_gripper_{true};
@@ -56,8 +56,8 @@ public:
           velocity_[i] <= 0 || acceleration_[i] <= 0 ||
           std::count(joints_.begin(), joints_.end(), joints_[i]) != 1)
         return controller_interface::CallbackReturn::ERROR;
-    sub_ = node->create_subscription<rebot_arm_teleop::msg::TeleopCommand>("~/commands", rclcpp::QoS(1),
-      [this](rebot_arm_teleop::msg::TeleopCommand::ConstSharedPtr msg) {
+    sub_ = node->create_subscription<rebot_arm_teleop_quest::msg::TeleopCommand>("~/commands", rclcpp::QoS(1),
+      [this](rebot_arm_teleop_quest::msg::TeleopCommand::ConstSharedPtr msg) {
         Packet packet;
         packet.received = Clock::now();
         const double age = (get_node()->now() - rclcpp::Time(msg->header.stamp)).seconds();
@@ -132,4 +132,4 @@ public:
   }
 };
 }
-PLUGINLIB_EXPORT_CLASS(rebot_arm_teleop::PositionStreamController, controller_interface::ControllerInterface)
+PLUGINLIB_EXPORT_CLASS(rebot_arm_teleop_quest::PositionStreamController, controller_interface::ControllerInterface)

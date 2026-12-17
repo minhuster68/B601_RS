@@ -9,5 +9,6 @@
         "/home/minh/apriltag_ws/install/apriltag_ros/local/lib/python3.10/dist-packages",
         "/opt/ros/humble/lib/python3.10/site-packages",
         "/opt/ros/humble/local/lib/python3.10/dist-packages"
-    ]
+    ],
+    "cmake.sourceDirectory": "/home/minh/B601_RS/Rebot_Arm_teleop_quest"
 }

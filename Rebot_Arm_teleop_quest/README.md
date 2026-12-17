@@ -2,7 +2,7 @@
 
 Hướng dẫn lệnh chạy: [Teleop Meta Quest Turtorial](teleop%20meta%20quest%20turtorial.md).
 
-Package `rebot_arm_teleop` chứa kết nối Quest, các script MuJoCo, IK Pinocchio
+Package `rebot_arm_teleop_quest` chứa kết nối Quest, các script MuJoCo, IK Pinocchio
 cho URDF thật và controller stream vị trí. Launch mặc định là **preview chỉ
 đọc encoder**, không enable motor và không có publisher lệnh tới controller.
 
@@ -15,9 +15,9 @@ bị `can0` như hướng dẫn hardware. Giữ nguyên vị trí robot đã đ�
 ```bash
 cd ~/B601_RS
 source /opt/ros/humble/setup.bash
-colcon build --symlink-install --packages-up-to rebot_arm_teleop
+colcon build --symlink-install --packages-up-to rebot_arm_teleop_quest
 source install/setup.bash
-ros2 launch rebot_arm_teleop quest_hardware.launch.py
+ros2 launch rebot_arm_teleop_quest quest_hardware.launch.py
 ```
 
 Launch tự chạy endpoint TCP 10000, monitor encoder, node teleop và RViz.
@@ -56,7 +56,7 @@ giới hạn motor vẫn ở YAML hardware. Không tăng tốc trước khi th�
 ## Điều khiển thật — dành cho giai đoạn thử tiếp theo
 
 ```bash
-ros2 launch rebot_arm_teleop quest_hardware.launch.py mode:=control
+ros2 launch rebot_arm_teleop_quest quest_hardware.launch.py mode:=control
 ```
 
 Lệnh này **enable 7 motor thật** bằng CSP và spawn `quest_joint_controller`.
@@ -89,7 +89,7 @@ mock_components, không mở CAN (kể cả khi mode control).
 
 ## Package layout và lệnh mới
 
-- `Rebot_Arm_teleop`: Quest/teleop, controller stream, MuJoCo, tài liệu Unity.
+- `Rebot_Arm_teleop_quest`: Quest/teleop, controller stream, MuJoCo, tài liệu Unity.
 - `Rebot_Arm_moveit`: demo mock và launch phần cứng dùng MoveIt:
   `ros2 launch rebot_arm_moveit hardware.launch.py mode:=monitor`.
 - `Rebot_Arm_hardware`: RSSystem, SocketCAN, protocol, config motor,
@@ -101,8 +101,8 @@ mock_components, không mở CAN (kể cả khi mode control).
 Các lệnh Quest/MuJoCo cũ chuyển package:
 
 ```bash
-ros2 launch rebot_arm_teleop quest_endpoint.launch.py
-ros2 run rebot_arm_teleop quest_target.py --simulate
+ros2 launch rebot_arm_teleop_quest quest_endpoint.launch.py
+ros2 run rebot_arm_teleop_quest quest_target.py --simulate
 ```
 
 Pinocchio trong Python ROS là dependency bắt buộc cho `quest_hardware.py`.
@@ -122,8 +122,8 @@ Tài liệu Wi-Fi/app: [CONNECT_QUEST_ROS.md](quest_unity/CONNECT_QUEST_ROS.md).
 Chạy lại trong terminal đã source ROS/workspace:
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 colcon test --packages-select rebot_arm_rs_hardware rebot_arm_moveit rebot_arm_teleop
-python3 Rebot_Arm_teleop/test/ros_mock_integration.py
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 colcon test --packages-select rebot_arm_rs_hardware rebot_arm_moveit rebot_arm_teleop_quest
+python3 Rebot_Arm_teleop_quest/test/ros_mock_integration.py
 ```
 
 ### RViz: phân biệt lỗi TF hiển thị với thiếu encoder
@@ -146,9 +146,9 @@ Mặc định `rotation:=fixed` vẫn là XYZ giữ hướng. Thêm `rotation:=r
 thử 6 bậc tự do trong mode preview, không gửi lệnh motor:
 
 ```bash
-ros2 launch rebot_arm_teleop quest_hardware.launch.py mode:=preview rotation:=rpy
+ros2 launch rebot_arm_teleop_quest quest_hardware.launch.py mode:=preview rotation:=rpy
 # Không cần CAN/robot, pose ban đầu dùng mock:
-# ros2 launch rebot_arm_teleop quest_hardware.launch.py mode:=preview rotation:=rpy mock:=true
+# ros2 launch rebot_arm_teleop_quest quest_hardware.launch.py mode:=preview rotation:=rpy mock:=true
 ```
 
 Thả grip một lần rồi bóp giữ: chốt cả vị trí/quaternion tay cầm và pose TCP
@@ -166,7 +166,7 @@ vẫn đóng/mở kẹp như trước; A/B không dùng. Giới hạn tốc đ�
 Thử XYZ + xoay trên phần cứng thật (enable motor):
 
 ```bash
-ros2 launch rebot_arm_teleop quest_hardware.launch.py mode:=control rotation:=rpy mock:=false
+ros2 launch rebot_arm_teleop_quest quest_hardware.launch.py mode:=control rotation:=rpy mock:=false
 ```
 
 `rotation:=fixed` vẫn là mặc định cho control XYZ. Giới hạn khớp, vận tốc,

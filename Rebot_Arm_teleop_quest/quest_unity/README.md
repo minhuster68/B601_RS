@@ -45,7 +45,7 @@ thay đổi topic, nút hay phép đổi pose; app vẫn gửi dữ liệu cho B
 ## Áp dụng lại vào checkout khác
 
 ```bash
-python3 Rebot_Arm_teleop/quest_unity/apply_passthrough.py /path/to/meta_quest_teleoperation/UnityProject
+python3 Rebot_Arm_teleop_quest/quest_unity/apply_passthrough.py /path/to/meta_quest_teleoperation/UnityProject
 ```
 
 Script có thể chạy lại, chỉ thêm package dependencies và chép

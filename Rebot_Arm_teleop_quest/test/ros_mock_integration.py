@@ -15,7 +15,7 @@ from nav_msgs.msg import Odometry
 from geometry_msgs.msg import PoseStamped
 import pinocchio as pin
 from std_msgs.msg import Bool, String
-from rebot_arm_teleop.msg import TeleopCommand
+from rebot_arm_teleop_quest.msg import TeleopCommand
 from tf2_ros import Buffer, TransformListener
 from ament_index_python.packages import get_package_share_directory
 import yaml
@@ -27,7 +27,7 @@ def run(mode, domain, rotation='fixed'):
     os.environ['ROS_DOMAIN_ID'] = str(domain); os.environ['ROS_LOCALHOST_ONLY'] = '1'
     logpath = Path(f'/tmp/b601-quest-{mode}-{rotation}-integration.log')
     log = logpath.open('w')
-    proc = subprocess.Popen(['ros2', 'launch', 'rebot_arm_teleop', 'quest_hardware.launch.py',
+    proc = subprocess.Popen(['ros2', 'launch', 'rebot_arm_teleop_quest', 'quest_hardware.launch.py',
         f'mode:={mode}', f'rotation:={rotation}', 'mock:=true', 'endpoint:=false', 'rviz:=false'],
         env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     rclpy.init(); node = rclpy.create_node('mock_quest_test')
@@ -62,7 +62,7 @@ def run(mode, domain, rotation='fixed'):
             pump(.1)
             if time.monotonic()>deadline: raise RuntimeError(logpath.read_text()[-3500:])
         pump(1.)
-        rviz = yaml.safe_load((Path(get_package_share_directory('rebot_arm_teleop')) / 'config/quest_preview.rviz').read_text())
+        rviz = yaml.safe_load((Path(get_package_share_directory('rebot_arm_teleop_quest')) / 'config/quest_preview.rviz').read_text())
         ghost = next(d for d in rviz['Visualization Manager']['Displays'] if d['Name']=='Target robot (preview)')
         # RViz appends its own slash. Match the actual TF lookup it performs.
         frame = ghost['TF Prefix'] + '/gripper_end'

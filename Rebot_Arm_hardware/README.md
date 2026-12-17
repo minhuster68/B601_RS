@@ -7,7 +7,7 @@ Package `rebot_arm_rs_hardware` dùng `can0` qua Linux SocketCAN. Ba lớp:
 - `rs_system`: plugin `ros2_control`, đọc encoder, điều khiển CSP và xử lý mimic.
 
 Launch ứng dụng đã chuyển sang package `rebot_arm_moveit`; driver không phụ thuộc
-MoveIt. Teleop Quest/preview encoder nằm trong `rebot_arm_teleop`.
+MoveIt. Teleop Quest/preview encoder nằm trong `rebot_arm_teleop_quest`.
 
 Các chế độ của launch MoveIt:
 
@@ -29,7 +29,7 @@ source install/setup.bash
 Driver cần `hardware_interface`, `pluginlib`, `rclcpp`. Các controller và
 ứng dụng launch thuộc dependency của MoveIt hoặc teleop.
 Để mở MoveIt, build `--packages-up-to rebot_arm_moveit`; để chạy Quest preview,
-build `--packages-up-to rebot_arm_teleop`. Xem README của hai package này.
+build `--packages-up-to rebot_arm_teleop_quest`. Xem README của hai package này.
 
 ## Cấu hình motor
 
@@ -267,6 +267,6 @@ qua giới hạn tốc độ, còn `requested` là lệnh controller yêu cầu.
   khớp, motor, giá trị yêu cầu và hai biên.
 
 Các bảo vệ này vẫn chốt lỗi và stop motor như trước. Chạm giới hạn mềm của
-teleop mô phỏng không phát lỗi phần cứng. Cầu nối Quest và giới hạn mềm lệnh nằm trong `rebot_arm_teleop`;
+teleop mô phỏng không phát lỗi phần cứng. Cầu nối Quest và giới hạn mềm lệnh nằm trong `rebot_arm_teleop_quest`;
 MoveIt/driver vẫn không thay đổi cách xử lý khi người dùng đẩy lệch khớp
 đang giữ điện. Chế độ control teleop mới chưa được xác minh trên motor thật.

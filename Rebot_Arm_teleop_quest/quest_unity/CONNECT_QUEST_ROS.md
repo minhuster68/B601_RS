@@ -1,7 +1,7 @@
 # Kết nối Quest 3 với ROS 2 Humble — B601-RS
 
 **Bước 4 — preview IK từ encoder thật:** xem [README teleop](../README.md).
-Package Quest đã chuyển sang `rebot_arm_teleop`; các lệnh bên dưới đã cập nhật.
+Package Quest đã chuyển sang `rebot_arm_teleop_quest`; các lệnh bên dưới đã cập nhật.
 
 Hướng dẫn sử dụng app **B601 Teleop Passthrough** đã cài trên Quest 3 để gửi
 pose và trạng thái nút về Ubuntu qua Wi-Fi, sau đó điều khiển B601-RS trong MuJoCo.
@@ -33,7 +33,7 @@ Hướng dẫn build app passthrough nằm trong [README.md](README.md).
 ```bash
 cd ~/B601_RS
 source /opt/ros/humble/setup.bash
-colcon build --symlink-install --packages-up-to rebot_arm_teleop
+colcon build --symlink-install --packages-up-to rebot_arm_teleop_quest
 ```
 
 Không cần build lại mỗi lần kết nối. Endpoint đã nằm trong workspace B601_RS,
@@ -60,7 +60,7 @@ lại mạng; kiểm tra mỗi phiên. Không nhập địa chỉ `127.0.0.1`, D
 cd ~/B601_RS
 source /opt/ros/humble/setup.bash
 source install/setup.bash
-ros2 launch rebot_arm_teleop quest_endpoint.launch.py
+ros2 launch rebot_arm_teleop_quest quest_endpoint.launch.py
 ```
 
 Giữ terminal này chạy. Mặc định server lắng nghe `0.0.0.0:10000`.
@@ -119,7 +119,7 @@ Dừng lệnh kiểm tra topic bằng Ctrl+C, rồi chạy:
 ```bash
 source /opt/ros/humble/setup.bash
 source ~/B601_RS/install/setup.bash
-ros2 run rebot_arm_teleop quest_target.py --simulate
+ros2 run rebot_arm_teleop_quest quest_target.py --simulate
 ```
 
 Robot khởi tạo với sáu góc tay `[0, 1.0, 1.2, 0, 0, 0]` rad.
@@ -160,11 +160,11 @@ Chỉ chạy một phiên mô phỏng tại một thời điểm. Đóng phiên 
 
 ```bash
 # XYZ riêng, giữ hướng kẹp
-ros2 run rebot_arm_teleop quest_target.py --simulate --axis x --rotation fixed
+ros2 run rebot_arm_teleop_quest quest_target.py --simulate --axis x --rotation fixed
 # Đổi x thành y hoặc z để thử trục khác.
 
 # Xoay riêng, khóa dịch chuyển
-ros2 run rebot_arm_teleop quest_target.py --simulate --axis none --rotation roll
+ros2 run rebot_arm_teleop_quest quest_target.py --simulate --axis none --rotation roll
 # Đổi roll thành pitch hoặc yaw để thử góc khác.
 ```
 
@@ -174,7 +174,7 @@ Thử dịch 2–3 cm hoặc xoay góc nhỏ trước khi chạy cả sáu bậc
 Chỉ hiện điểm đích, chưa chạy vật lý:
 
 ```bash
-ros2 run rebot_arm_teleop quest_target.py  --simulate
+ros2 run rebot_arm_teleop_quest quest_target.py  --simulate
 ```
 
 ### Khi mất dữ liệu
@@ -266,7 +266,7 @@ lỗi CAN, có thể stop mô-men khi lỗi.
 ## Teleop 6D trên robot thật
 
 Launch phần cứng với `mode:=control rotation:=rpy mock:=false` trong package
-`rebot_arm_teleop` bật XYZ + xoay tương đối (motor thật được enable).
+`rebot_arm_teleop_quest` bật XYZ + xoay tương đối (motor thật được enable).
 `rotation:=fixed` mặc định vẫn giữ hướng. Xem điều kiện thử, giới hạn và
 cách kết thúc phiên trong [README teleop](../README.md).
 

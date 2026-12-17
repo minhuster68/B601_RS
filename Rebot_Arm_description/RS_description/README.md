@@ -105,4 +105,4 @@ The RS runtime source identifies `LAN-GER/reBot-B601-RS-for-mujoco_sim` revision
 
 ## Quest teleop
 
-Quest/MuJoCo và teleop encoder đã chuyển sang [Rebot_Arm_teleop](../../Rebot_Arm_teleop/README.md).
+Quest/MuJoCo và teleop encoder đã chuyển sang [Rebot_Arm_teleop_quest](../../Rebot_Arm_teleop_quest/README.md).

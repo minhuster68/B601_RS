@@ -147,4 +147,4 @@ ros2 launch rebot_arm_moveit hardware.launch.py mode:=monitor
 
 Config motor vẫn ở `Rebot_Arm_hardware/config/motors.yaml`. Xem README
 hardware để chuẩn bị CAN/calibration. Quest teleop nằm riêng trong
-`Rebot_Arm_teleop`, không cần khởi động MoveIt.
+`Rebot_Arm_teleop_quest`, không cần khởi động MoveIt.

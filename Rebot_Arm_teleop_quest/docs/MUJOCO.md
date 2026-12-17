@@ -8,7 +8,7 @@ Cần Python MuJoCo trong cùng môi trường Python với ROS (`import mujoco`
 source /opt/ros/humble/setup.bash
 colcon build --symlink-install --packages-select rebot_arm_rs_description
 source install/setup.bash
-ros2 run rebot_arm_teleop quest_target.py
+ros2 run rebot_arm_teleop_quest quest_target.py
 ```
 
 Giữ grip để chốt vị trí tay cầm và pose TCP hiện tại, sau đó cập nhật điểm
@@ -24,7 +24,7 @@ Kiểm tra kiểu nút bằng `ros2 topic type /right_grip_button_state`; nếu 
 message số có trường `data`, ví dụ Int32, truyền:
 
 ```bash
-ros2 run rebot_arm_teleop quest_target.py --ros-args -p grip_message_type:=std_msgs/msg/Int32
+ros2 run rebot_arm_teleop_quest quest_target.py --ros-args -p grip_message_type:=std_msgs/msg/Int32
 ```
 
 Điểm đích cũng được publish trên `/quest/target_pose` (`PoseStamped`, frame
@@ -44,7 +44,7 @@ Không cần source hoặc build workspace Quest riêng.
 source /opt/ros/humble/setup.bash
 colcon build --symlink-install --packages-up-to rebot_arm_rs_description
 source install/setup.bash
-ros2 launch rebot_arm_teleop quest_endpoint.launch.py
+ros2 launch rebot_arm_teleop_quest quest_endpoint.launch.py
 ```
 
 Trên Quest 3, mở **Unknown Sources → ROS Teleop**, nhập IP Wi-Fi của Ubuntu
@@ -62,7 +62,7 @@ ros2 topic echo /right_controller_odom --once
 ```
 
 Mở terminal khác, source ROS Humble và `B601_RS/install/setup.bash`, rồi chạy
-`ros2 run rebot_arm_teleop quest_target.py` để xem điểm đích.
+`ros2 run rebot_arm_teleop_quest quest_target.py` để xem điểm đích.
 
 ### Teleop XYZ trong MuJoCo bằng grip tay phải
 
@@ -72,10 +72,10 @@ Giữ endpoint chạy ở terminal riêng. Trong terminal mới:
 source /opt/ros/humble/setup.bash
 source install/setup.bash
 # Thử từng trục; đóng cửa sổ hoặc Ctrl+C trước khi đổi lệnh.
-ros2 run rebot_arm_teleop quest_target.py --simulate --axis x
-# ros2 run rebot_arm_teleop quest_target.py --simulate --axis y
-# ros2 run rebot_arm_teleop quest_target.py --simulate --axis z
-# ros2 run rebot_arm_teleop quest_target.py --simulate --axis xyz
+ros2 run rebot_arm_teleop_quest quest_target.py --simulate --axis x
+# ros2 run rebot_arm_teleop_quest quest_target.py --simulate --axis y
+# ros2 run rebot_arm_teleop_quest quest_target.py --simulate --axis z
+# ros2 run rebot_arm_teleop_quest quest_target.py --simulate --axis xyz
 ```
 
 Robot bắt đầu ở tư thế `[0, 1.0, 1.2, 0, 0, 0]` rad. Bóp **nút grip bên
@@ -98,7 +98,7 @@ hardware launch để thử công cụ mô phỏng này.
 Kiểm thử tự động (cần ROS và MuJoCo trong Python):
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q Rebot_Arm_teleop/test/test_quest_sim.py
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q Rebot_Arm_teleop_quest/test/test_quest_sim.py
 ```
 
 ### Teleop hướng kẹp: roll, pitch, yaw
@@ -106,7 +106,7 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q Rebot_Arm_teleop/test/test
 Mặc định hiện tại là **XYZ + xoay 3 trục** (`--rotation rpy`):
 
 ```bash
-ros2 run rebot_arm_teleop quest_target.py --simulate
+ros2 run rebot_arm_teleop_quest quest_target.py --simulate
 ```
 
 Giữ grip chốt vị trí và quaternion của tay cầm cùng pose TCP thực tế.
@@ -119,10 +119,10 @@ Phép đổi frame này vẫn cần đối chiếu chiều xoay trên kính th�
 Thử riêng từng góc với XYZ khóa tại vị trí khi bóp grip:
 
 ```bash
-ros2 run rebot_arm_teleop quest_target.py --simulate --axis none --rotation roll
+ros2 run rebot_arm_teleop_quest quest_target.py --simulate --axis none --rotation roll
 # Đóng phiên trước khi chuyển chế độ:
-# ros2 run rebot_arm_teleop quest_target.py --simulate --axis none --rotation pitch
-# ros2 run rebot_arm_teleop quest_target.py --simulate --axis none --rotation yaw
+# ros2 run rebot_arm_teleop_quest quest_target.py --simulate --axis none --rotation pitch
+# ros2 run rebot_arm_teleop_quest quest_target.py --simulate --axis none --rotation yaw
 ```
 
 Roll/pitch/yaw riêng là thành phần vector xoay tương đối theo X/Y/Z của

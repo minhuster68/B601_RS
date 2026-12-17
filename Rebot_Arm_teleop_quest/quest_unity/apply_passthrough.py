@@ -18,4 +18,4 @@ data['dependencies']['com.unity.xr.arfoundation'] = '6.1.1'
 manifest.write_text(json.dumps(data, indent=2) + '\n')
 source = Path(__file__).parent / 'passthrough'
 shutil.copytree(source, project / 'Assets/B601Passthrough', dirs_exist_ok=True)
-print('Applied passthrough files. Open Unity and follow Rebot_Arm_teleop/quest_unity/README.md to enable Android features and build.')
+print('Applied passthrough files. Open Unity and follow Rebot_Arm_teleop_quest/quest_unity/README.md to enable Android features and build.')

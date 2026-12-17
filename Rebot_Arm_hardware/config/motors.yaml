@@ -11,7 +11,7 @@ host_id: 253
 calibration_confirmed: true
 feedback_timeout_s: 0.15
 startup_timeout_s: 2.0
-poll_rate_hz: 50.0
+poll_rate_hz: 100.0
 max_control_period_s: 0.05
 watchdog_ms: 200
 # Feedback overtravel only, in LOAD-SIDE motor radians. Commands stay within URDF.
@@ -28,8 +28,8 @@ joints:
     motor_zero_rad: 0.0
     joint_zero: 0.0
     motor_radians_per_joint_unit: 1.0
-    max_velocity: 0.2
-    max_tracking_error: 0.15
+    max_velocity: 3.0
+    max_tracking_error: 0.6
     current_limit_a: 14.3
   joint2:
     model: RS06
@@ -38,8 +38,8 @@ joints:
     motor_zero_rad: 0.0
     joint_zero: 0.0
     motor_radians_per_joint_unit: 1.0
-    max_velocity: 0.2
-    max_tracking_error: 0.15
+    max_velocity: 3.0
+    max_tracking_error: 0.6
     current_limit_a: 14.3
   joint3:
     model: RS06
@@ -48,8 +48,8 @@ joints:
     motor_zero_rad: 0.0
     joint_zero: 0.0
     motor_radians_per_joint_unit: 1.0
-    max_velocity: 0.2
-    max_tracking_error: 0.15
+    max_velocity: 3.0
+    max_tracking_error: 0.6
     current_limit_a: 14.3
   joint4:
     model: RS00
@@ -58,8 +58,8 @@ joints:
     motor_zero_rad: 0.0
     joint_zero: 0.0
     motor_radians_per_joint_unit: 1.0
-    max_velocity: 0.2
-    max_tracking_error: 0.15
+    max_velocity: 3.0
+    max_tracking_error: 0.6
     current_limit_a: 4.7
   joint5:
     model: RS00
@@ -68,8 +68,8 @@ joints:
     motor_zero_rad: 0.0
     joint_zero: 0.0
     motor_radians_per_joint_unit: 1.0
-    max_velocity: 0.2
-    max_tracking_error: 0.15
+    max_velocity: 3.0
+    max_tracking_error: 0.6
     current_limit_a: 4.7
   joint6:
     model: RS00
@@ -78,8 +78,8 @@ joints:
     motor_zero_rad: 0.0
     joint_zero: 0.0
     motor_radians_per_joint_unit: 1.0
-    max_velocity: 0.2
-    max_tracking_error: 0.15
+    max_velocity: 3.0
+    max_tracking_error: 0.6
     current_limit_a: 4.7
   gripper_joint1:
     model: RS00
@@ -89,6 +89,6 @@ joints:
     joint_zero: 0.0
     # (7.49925 - 1.53624) rad / 0.05 m per finger; full opening measured 100 mm.
     motor_radians_per_joint_unit: 119.2602
-    max_velocity: 0.01
-    max_tracking_error: 0.005
+    max_velocity: 0.15
+    max_tracking_error: 0.02
     current_limit_a: 4.7

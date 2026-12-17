@@ -1,7 +1,7 @@
 # Teleop Meta Quest Turtorial
 
 Hướng dẫn chạy Meta Quest 3 với B601-RS trong MuJoCo, preview RViz và trên
-robot thật. Package ROS 2: `rebot_arm_teleop`, workspace: `~/B601_RS`.
+robot thật. Package ROS 2: `rebot_arm_teleop_quest`, workspace: `~/B601_RS`.
 
 ## 1. Chuẩn bị chung
 
@@ -19,7 +19,7 @@ Build khi mới lấy source hoặc có thay đổi:
 ```bash
 cd ~/B601_RS
 source /opt/ros/humble/setup.bash
-colcon build --symlink-install --packages-up-to rebot_arm_teleop
+colcon build --symlink-install --packages-up-to rebot_arm_teleop_quest
 source install/setup.bash
 ```
 
@@ -49,7 +49,7 @@ Không cần cấp nguồn robot hoặc kết nối CAN.
 cd ~/B601_RS
 source /opt/ros/humble/setup.bash
 source install/setup.bash
-ros2 launch rebot_arm_teleop quest_endpoint.launch.py
+ros2 launch rebot_arm_teleop_quest quest_endpoint.launch.py
 ```
 
 Giữ terminal này chạy, mở app Quest và kết nối tới IP Ubuntu.
@@ -59,19 +59,19 @@ Giữ terminal này chạy, mở app Quest và kết nối tới IP Ubuntu.
 ```bash
 source /opt/ros/humble/setup.bash
 source ~/B601_RS/install/setup.bash
-ros2 run rebot_arm_teleop quest_target.py --simulate
+ros2 run rebot_arm_teleop_quest quest_target.py --simulate
 ```
 
 Nếu chỉ muốn XYZ, giữ nguyên hướng kẹp, chạy lệnh này thay thế:
 
 ```bash
-ros2 run rebot_arm_teleop quest_target.py --simulate --rotation fixed
+ros2 run rebot_arm_teleop_quest quest_target.py --simulate --rotation fixed
 ```
 
 Thử riêng từng trục, đóng phiên trước khi đổi lệnh:
 
 ```bash
-ros2 run rebot_arm_teleop quest_target.py --simulate --axis x --rotation fixed
+ros2 run rebot_arm_teleop_quest quest_target.py --simulate --axis x --rotation fixed
 # Đổi x thành y hoặc z.
 ```
 
@@ -88,7 +88,7 @@ Launch preview tự chạy TCP endpoint, không cần terminal endpoint riêng.
 cd ~/B601_RS
 source /opt/ros/humble/setup.bash
 source install/setup.bash
-ros2 launch rebot_arm_teleop quest_hardware.launch.py mode:=preview rotation:=rpy mock:=true
+ros2 launch rebot_arm_teleop_quest quest_hardware.launch.py mode:=preview rotation:=rpy mock:=true
 ```
 
 Cả mô hình actual và target trong lần thử này đều là mô phỏng.
@@ -101,7 +101,7 @@ Cấp nguồn robot, kết nối USB-CAN và bật `can0` như mục 4. Sau đó
 cd ~/B601_RS
 source /opt/ros/humble/setup.bash
 source install/setup.bash
-ros2 launch rebot_arm_teleop quest_hardware.launch.py mode:=preview rotation:=rpy mock:=false
+ros2 launch rebot_arm_teleop_quest quest_hardware.launch.py mode:=preview rotation:=rpy mock:=false
 ```
 
 Preview không enable motor để giữ tay; đặt robot ổn định hoặc có cơ cấu đỡ.
@@ -153,7 +153,7 @@ xác nhận pose encoder khớp robot và chuẩn bị dừng khẩn trước kh
 cd ~/B601_RS
 source /opt/ros/humble/setup.bash
 source install/setup.bash
-ros2 launch rebot_arm_teleop quest_hardware.launch.py mode:=control rotation:=rpy mock:=false
+ros2 launch rebot_arm_teleop_quest quest_hardware.launch.py mode:=control rotation:=rpy mock:=false
 ```
 
 ### Chỉ XYZ, giữ nguyên hướng kẹp
@@ -161,7 +161,7 @@ ros2 launch rebot_arm_teleop quest_hardware.launch.py mode:=control rotation:=rp
 Chạy lệnh này thay cho lệnh 6D phía trên:
 
 ```bash
-ros2 launch rebot_arm_teleop quest_hardware.launch.py mode:=control rotation:=fixed mock:=false
+ros2 launch rebot_arm_teleop_quest quest_hardware.launch.py mode:=control rotation:=fixed mock:=false
 ```
 
 Cả hai launch đều tự mở endpoint TCP và RViz. Nếu chủ động giữ endpoint riêng

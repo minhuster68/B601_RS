@@ -1,0 +1,32 @@
+{
+  "joints": {
+    "joint1": {
+      "zero_ticks": 3093,
+      "direction": 1
+    },
+    "joint2": {
+      "zero_ticks": 1065,
+      "direction": -1
+    },
+    "joint3": {
+      "zero_ticks": 2843,
+      "direction": 1
+    },
+    "joint4": {
+      "zero_ticks": 1652,
+      "direction": 1
+    },
+    "joint5": {
+      "zero_ticks": 1513,
+      "direction": -1
+    },
+    "joint6": {
+      "zero_ticks": 4015,
+      "direction": 1
+    }
+  },
+  "gripper": {
+    "closed_ticks": 970,
+    "open_ticks": 1801
+  }
+}

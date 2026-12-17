@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.8)
-project(rebot_arm_teleop)
+project(rebot_arm_teleop_quest)
 set(CMAKE_CXX_STANDARD 17)
 find_package(ament_cmake REQUIRED)
 find_package(controller_interface REQUIRED)

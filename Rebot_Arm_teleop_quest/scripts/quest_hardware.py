@@ -19,7 +19,7 @@ from std_msgs.msg import Bool, String
 from ament_index_python.packages import get_package_share_directory
 import yaml
 
-from rebot_arm_teleop.msg import TeleopCommand
+from rebot_arm_teleop_quest.msg import TeleopCommand
 from teleop_core import Kinematics, TeleopPolicy, NAMES
 
 

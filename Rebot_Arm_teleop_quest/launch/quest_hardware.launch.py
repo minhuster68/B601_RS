@@ -14,7 +14,7 @@ import yaml
 def _setup(context):
     def value(name):
         return LaunchConfiguration(name).perform(context)
-    share = Path(get_package_share_directory('rebot_arm_teleop'))
+    share = Path(get_package_share_directory('rebot_arm_teleop_quest'))
     hardware = Path(get_package_share_directory('rebot_arm_rs_hardware'))
     description = Path(get_package_share_directory('rebot_arm_rs_description'))
     motors_file = str(Path(value('motors_file')).expanduser())
@@ -39,7 +39,7 @@ def _setup(context):
     controller_config = {
         'update_rate': 100,
         'joint_state_broadcaster': {'type': 'joint_state_broadcaster/JointStateBroadcaster'},
-        'quest_joint_controller': {'type': 'rebot_arm_teleop/PositionStreamController'},
+        'quest_joint_controller': {'type': 'rebot_arm_teleop_quest/PositionStreamController'},
     }
     actions = [
         LogInfo(msg=('MOCK TEST' if mock else 'REAL ENCODER') +
@@ -79,7 +79,7 @@ def _setup(context):
     if value('endpoint') == 'true':
         actions.append(Node(package='ros_tcp_endpoint', executable='default_server_endpoint', output='screen',
                             parameters=[{'ROS_IP': '0.0.0.0', 'ROS_TCP_PORT': 10000}]))
-    actions.append(Node(package='rebot_arm_teleop', executable='quest_hardware.py', output='screen',
+    actions.append(Node(package='rebot_arm_teleop_quest', executable='quest_hardware.py', output='screen',
         parameters=[{**{k: v for k, v in tuning.items() if k != 'command_timeout_s'},
                      'motors_file': motors_file, 'publish_commands': not preview,
                      'rotation_mode': rotation}]))
