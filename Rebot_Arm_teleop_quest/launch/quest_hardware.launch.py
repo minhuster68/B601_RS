@@ -22,9 +22,13 @@ def _setup(context):
     tuning = yaml.safe_load((share / 'config/teleop.yaml').read_text())
     preview = value('mode') == 'preview'
     rotation = value('rotation')
+    ik_backend = value('ik_backend')
+    frax_python = Path(value('frax_python')).expanduser()
+    if ik_backend == 'frax' and not frax_python.is_file():
+        raise FileNotFoundError(f'FRAX Python not found at {frax_python}. See the Quest README.')
     mock = value('mock') == 'true'
     builder = runpy.run_path(str(hardware / 'tools/hardware_description.py'))
-    xml = builder['_build_description'](description, motors, preview)
+    xml = builder['_build_description'](description, motors, preview, gravity_mode=value('gravity_mode'))
     root = ET.fromstring(xml)
     controls = root.find('ros2_control')
     if mock:
@@ -82,7 +86,8 @@ def _setup(context):
     actions.append(Node(package='rebot_arm_teleop_quest', executable='quest_hardware.py', output='screen',
         parameters=[{**{k: v for k, v in tuning.items() if k != 'command_timeout_s'},
                      'motors_file': motors_file, 'publish_commands': not preview,
-                     'rotation_mode': rotation}]))
+                     'rotation_mode': rotation, 'ik_backend': ik_backend,
+                     'frax_python': str(frax_python)}]))
     # A second robot model is a visualization only, with a separate description,
     # joint_states topic and TF prefix. It cannot write to ros2_control.
     root.remove(controls)
@@ -106,7 +111,12 @@ def generate_launch_description():
         DeclareLaunchArgument('mode', default_value='preview', choices=['preview', 'control']),
         DeclareLaunchArgument('rotation', default_value='fixed', choices=['fixed', 'rpy'],
                               description='fixed: XYZ; rpy: XYZ + relative orientation'),
+        DeclareLaunchArgument('ik_backend', default_value='pinocchio', choices=['pinocchio', 'frax']),
+        DeclareLaunchArgument('frax_python', default_value=str(Path.home() / '.local/share/b601_rs/frax-ik/bin/python'),
+                              description='Python executable in the FRAX environment.'),
         DeclareLaunchArgument('motors_file', default_value=str(hardware / 'config/motors.yaml')),
+        DeclareLaunchArgument('gravity_mode', default_value='config', choices=['config', 'off', 'preview', 'on'],
+                              description='Override URDF gravity compensation mode from motors.yaml.'),
         DeclareLaunchArgument('endpoint', default_value='true', choices=['true', 'false']),
         DeclareLaunchArgument('rviz', default_value='true', choices=['true', 'false']),
         DeclareLaunchArgument('mock', default_value='false', choices=['true', 'false'],

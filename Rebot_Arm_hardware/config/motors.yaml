@@ -8,6 +8,12 @@
 # Owner enabled calibration_confirmed for commissioning; real control validation is pending.
 can_interface: can0
 host_id: 253
+# Motor command mode on RobStride private CAN. Set csp to use the position register again.
+control_mode: mit
+# off: disabled; preview: publish an estimate; on: add feedforward in MIT control.
+gravity_mode: "off"
+gravity_scale: 0.25
+gravity_ramp_s: 2.0
 calibration_confirmed: true
 feedback_timeout_s: 0.15
 startup_timeout_s: 2.0
@@ -20,6 +26,9 @@ position_limit_tolerance_rad: 0.05
 
 # motor_radians_per_joint_unit refers to the motor's LOAD-SIDE mechPos,
 # not its internal rotor. Arm units: rad; gripper units: metres per finger.
+# MIT gains follow LeRobot rebot_b601_follower RS_PROFILE in load-side motor units.
+# Arm torque settings cap the estimated spring term. Gripper settings cap the
+# host feedforward torque (N m), with the lower limit used while nearly stationary.
 joints:
   joint1:
     model: RS06
@@ -31,6 +40,9 @@ joints:
     max_velocity: 3.0
     max_tracking_error: 0.6
     current_limit_a: 14.3
+    mit_kp: 50.0
+    mit_kd: 3.0
+    mit_torque_limit_nm: 11.0
   joint2:
     model: RS06
     motor_id: 2
@@ -41,6 +53,9 @@ joints:
     max_velocity: 3.0
     max_tracking_error: 0.6
     current_limit_a: 14.3
+    mit_kp: 150.0
+    mit_kd: 10.0
+    mit_torque_limit_nm: 11.0
   joint3:
     model: RS06
     motor_id: 3
@@ -51,6 +66,9 @@ joints:
     max_velocity: 3.0
     max_tracking_error: 0.6
     current_limit_a: 14.3
+    mit_kp: 150.0
+    mit_kd: 10.0
+    mit_torque_limit_nm: 11.0
   joint4:
     model: RS00
     motor_id: 4
@@ -61,6 +79,9 @@ joints:
     max_velocity: 3.0
     max_tracking_error: 0.6
     current_limit_a: 4.7
+    mit_kp: 50.0
+    mit_kd: 5.0
+    mit_torque_limit_nm: 5.0
   joint5:
     model: RS00
     motor_id: 5
@@ -71,6 +92,9 @@ joints:
     max_velocity: 3.0
     max_tracking_error: 0.6
     current_limit_a: 4.7
+    mit_kp: 50.0
+    mit_kd: 4.0
+    mit_torque_limit_nm: 5.0
   joint6:
     model: RS00
     motor_id: 6
@@ -81,6 +105,9 @@ joints:
     max_velocity: 3.0
     max_tracking_error: 0.6
     current_limit_a: 4.7
+    mit_kp: 50.0
+    mit_kd: 4.0
+    mit_torque_limit_nm: 5.0
   gripper_joint1:
     model: RS00
     motor_id: 7
@@ -92,3 +119,9 @@ joints:
     max_velocity: 0.15
     max_tracking_error: 0.02
     current_limit_a: 4.7
+    mit_kp: 12.0
+    mit_kd: 0.05
+    mit_torque_limit_nm: 3.5
+    mit_hold_torque_limit_nm: 1.0
+    # Firmware damping alongside the capped host PD torque.
+    mit_motor_damping: 1.5

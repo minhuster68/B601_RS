@@ -179,6 +179,36 @@ và chiều xoay sau khi xác nhận preview. Khi dừng launch hoặc driver l�
 có thể bị ngắt làm tay rơi; thả grip để giữ vị trí trước và đỡ tay khi kết thúc.
 Không cần sửa `teleop.yaml` hoặc cài lại APK để thử preview xoay.
 
+## Thử backend FRAX cho Quest
+
+`ik_backend:=frax` chọn bộ giải QP của FRAX cho sáu khớp tay trong
+`quest_hardware.launch.py`. Node ROS 2 Humble dùng Python hệ thống và gửi yêu
+cầu đến tiến trình FRAX bằng Python riêng. FRAX chạy trên CPU và khởi động
+trước khi node nhận teleop. Khi tiến trình lỗi hoặc quá thời gian, node báo
+`IK_BACKEND_ERROR` và chốt giữ theo encoder.
+
+Nếu cần dựng lại môi trường FRAX, dùng Python 3.11 trở lên. Trên máy có
+Miniforge với Python 3.12 của môi trường `lerobot`, dùng đường dẫn đầy đủ
+`~/miniforge3/envs/lerobot/bin/python` ở lệnh đầu.
+
+```bash
+python3.12 -m venv ~/.local/share/b601_rs/frax-ik
+~/.local/share/b601_rs/frax-ik/bin/python -m pip install \
+  'frax[ik] @ git+https://github.com/StanfordASL/frax.git@a45d105ea30c69eee752cdddd900e6b912c9d72b' \
+  'jax==0.9.1' 'elastiqp[jax]==0.2.1'
+```
+
+Chạy preview trên mô hình mock rồi kết nối Quest vào IP Ubuntu, cổng `10000`.
+`frax_python:=<đường-dẫn>` chọn môi trường FRAX khác khi cần.
+
+```bash
+cd ~/B601_RS
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+ros2 launch rebot_arm_teleop_quest quest_hardware.launch.py \
+  mode:=preview mock:=true rotation:=rpy ik_backend:=frax
+```
+
 ## Nút A: về home zero của URDF
 
 Trong `quest_hardware.launch.py` (preview/control, XYZ/6D), bấm **A tay phải**

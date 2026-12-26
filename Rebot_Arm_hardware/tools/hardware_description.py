@@ -16,7 +16,7 @@ def _id(value, label):
     return int(value)
 
 
-def _build_description(description_share, config, read_only):
+def _build_description(description_share, config, read_only, mit_tuning=False, gravity_mode=None):
     loader = runpy.run_path(str(description_share / "launch" / "display.launch.py"))
     root = ET.fromstring(loader["_robot_description"](description_share))
     ET.SubElement(root, "link", {"name": "world"})
@@ -50,6 +50,32 @@ def _build_description(description_share, config, read_only):
     parameter(hardware, "host_id", host)
     parameter(hardware, "read_only", read_only)
     parameter(hardware, "calibration_confirmed", config["calibration_confirmed"])
+    control_mode = config.get("control_mode", "csp")
+    if control_mode not in ("mit", "csp"):
+        raise ValueError("control_mode must be mit or csp")
+    if mit_tuning and (read_only or control_mode != "mit"):
+        raise ValueError("Gain tuning requires control_mode: mit and command interfaces")
+    parameter(hardware, "control_mode", control_mode)
+    if gravity_mode is None or gravity_mode == "config":
+        gravity_mode = config.get("gravity_mode", "off")
+    # A read-only launch can always display the estimate.
+    if read_only and gravity_mode == "on":
+        gravity_mode = "preview"
+    if gravity_mode not in ("off", "preview", "on"):
+        raise ValueError("gravity_mode must be off, preview or on")
+    if gravity_mode == "on" and control_mode != "mit":
+        raise ValueError("gravity_mode: on requires MIT control")
+    if gravity_mode != "off":
+        parameter(hardware, "gravity_mode", gravity_mode)
+    if gravity_mode == "on":
+        scale = _number(config.get("gravity_scale", 0.25), "gravity_scale")
+        ramp = _number(config.get("gravity_ramp_s", 2.0), "gravity_ramp_s")
+        if not 0 < scale <= 1 or ramp <= 0:
+            raise ValueError("gravity_scale must be in (0,1] and gravity_ramp_s must be positive")
+        parameter(hardware, "gravity_scale", scale)
+        parameter(hardware, "gravity_ramp_s", ramp)
+    if mit_tuning:
+        parameter(hardware, "mit_tuning", True)
     for key in ("feedback_timeout_s", "startup_timeout_s", "poll_rate_hz", "max_control_period_s", "watchdog_ms"):
         parameter(hardware, key, _number(config.get(key), key))
     tolerance = _number(config.get("position_limit_tolerance_rad", 0.05), "position_limit_tolerance_rad")
@@ -90,11 +116,32 @@ def _build_description(description_share, config, read_only):
             raise ValueError(f"{name}: control requires a positive current_limit_a")
         parameter(joint, "current_limit_a", current)
         if not read_only:
+            if control_mode == "mit":
+                model = motor.get("model")
+                if model not in ("RS06", "RS00"):
+                    raise ValueError(f"{name}: MIT requires model RS06 or RS00")
+                parameter(joint, "model", model)
+                for key in ("mit_kp", "mit_kd", "mit_torque_limit_nm"):
+                    parameter(joint, key, _number(motor.get(key), f"{name}.{key}"))
+                if name == "gripper_joint1":
+                    key = "mit_hold_torque_limit_nm"
+                    parameter(joint, key, _number(motor.get(key), f"{name}.{key}"))
+                    if "mit_motor_damping" in motor:
+                        key = "mit_motor_damping"
+                        parameter(joint, key, _number(motor[key], f"{name}.{key}"))
             command = ET.SubElement(joint, "command_interface", {"name": "position"})
             parameter(command, "min", lower)
             parameter(command, "max", upper)
         ET.SubElement(joint, "state_interface", {"name": "position"})
         ET.SubElement(joint, "state_interface", {"name": "velocity"})
+        if gravity_mode != "off" and source.get("type") == "revolute":
+            ET.SubElement(joint, "state_interface", {"name": "gravity_torque"})
+            ET.SubElement(joint, "state_interface", {"name": "gravity_feedforward"})
+        if mit_tuning:
+            for gain in ("mit_kp", "mit_kd"):
+                ET.SubElement(joint, "command_interface", {"name": gain})
+                state = ET.SubElement(joint, "state_interface", {"name": gain})
+                parameter(state, "initial_value", motor[gain])
 
     for source in root.findall("joint"):
         mimic = source.find("mimic")

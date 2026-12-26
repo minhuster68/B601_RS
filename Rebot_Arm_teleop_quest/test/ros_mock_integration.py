@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """ROS integration in isolated domains with mock hardware only; no SocketCAN."""
+import argparse
 import os
 import json
 from pathlib import Path
@@ -21,14 +22,15 @@ from ament_index_python.packages import get_package_share_directory
 import yaml
 
 
-def run(mode, domain, rotation='fixed'):
+def run(mode, domain, rotation='fixed', ik_backend='pinocchio'):
     env = os.environ.copy(); env['ROS_DOMAIN_ID'] = str(domain); env['ROS_LOCALHOST_ONLY'] = '1'
     # rclpy context uses the process environment, independent of launch's env.
     os.environ['ROS_DOMAIN_ID'] = str(domain); os.environ['ROS_LOCALHOST_ONLY'] = '1'
-    logpath = Path(f'/tmp/b601-quest-{mode}-{rotation}-integration.log')
+    logpath = Path(f'/tmp/b601-quest-{mode}-{rotation}-{ik_backend}-integration.log')
     log = logpath.open('w')
     proc = subprocess.Popen(['ros2', 'launch', 'rebot_arm_teleop_quest', 'quest_hardware.launch.py',
-        f'mode:={mode}', f'rotation:={rotation}', 'mock:=true', 'endpoint:=false', 'rviz:=false'],
+        f'mode:={mode}', f'rotation:={rotation}', f'ik_backend:={ik_backend}',
+        'mock:=true', 'endpoint:=false', 'rviz:=false'],
         env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     rclpy.init(); node = rclpy.create_node('mock_quest_test')
     actual, target, statuses = {}, {}, []
@@ -57,7 +59,7 @@ def run(mode, domain, rotation='fixed'):
             rclpy.spin_once(node,timeout_sec=.005)
             time.sleep(.015)
     try:
-        deadline=time.monotonic()+12
+        deadline=time.monotonic() + (55 if ik_backend == 'frax' else 12)
         while len(actual)<8 or len(target)<8:
             pump(.1)
             if time.monotonic()>deadline: raise RuntimeError(logpath.read_text()[-3500:])
@@ -157,7 +159,10 @@ def run(mode, domain, rotation='fixed'):
 
 
 if __name__=='__main__':
-    run('preview',194)
-    run('control',195)
-    run('preview',196,'rpy')
-    run('control',197,'rpy')
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--ik-backend', default='pinocchio', choices=['pinocchio', 'frax'])
+    args = parser.parse_args()
+    run('preview', 194, ik_backend=args.ik_backend)
+    run('control', 195, ik_backend=args.ik_backend)
+    run('preview', 196, 'rpy', ik_backend=args.ik_backend)
+    run('control', 197, 'rpy', ik_backend=args.ik_backend)

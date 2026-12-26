@@ -94,21 +94,24 @@ ros2 launch rebot_arm_teleop_leader_follower leader_hardware.launch.py mode:=mon
 ```
 
 Sau khi encoder đã đúng và tay follower được đỡ khi mất mô-men, dừng monitor
-và mở control. Lúc khởi động controller giữ tư thế đo từ encoder. Mặc định
-tốc độ tối đa lấy theo `motors.yaml`, hiện là 0,2 rad/s cho mỗi khớp tay và
-0,01 m/s cho mỗi ngón kẹp. Có thể đặt mức thấp hơn bằng `arm_speed` (rad/s)
-và `gripper_speed` (m/s). Follower theo lượng xoay của leader trong phạm vi
+và mở control. Lúc khởi động controller giữ tư thế đo từ encoder. Tốc độ tối đa
+lấy theo `motors.yaml`. Có thể đặt mức thấp hơn bằng `arm_speed` (rad/s) và
+`gripper_speed` (m/s). Follower theo lượng xoay của leader trong phạm vi
 tốc độ và gia tốc của bộ điều khiển.
 
 ```bash
 ros2 launch rebot_arm_teleop_leader_follower leader_hardware.launch.py mode:=control
 ```
 
-Cầm leader ở tư thế thoải mái rồi bật bám từ terminal khác. Follower bắt đầu
-từ góc khớp và độ mở kẹp đo được lúc bật. Mỗi chuyển động leader sau đó cộng
-vào đích follower theo từng khớp. Tại biên, đích bỏ phần dịch vượt giới hạn
-để nhận ngay bước dịch quay vào. Khi mất dữ liệu leader, bộ điều khiển giữ vị
-trí encoder, hủy bám và chờ lệnh bật mới. Lần bật mới lấy mốc ở dáng hiện tại.
+Cầm leader ở tư thế thoải mái rồi nhấn **Enter trong terminal đang chạy launch**
+để bật bám. Nhấn **Enter** lần nữa để dừng bám và giữ vị trí. Follower lấy
+mốc ở góc khớp và độ mở kẹp đo được lúc bật. Tại biên, đích bỏ phần dịch vượt
+giới hạn để nhận ngay bước dịch quay vào. Khi mất dữ liệu leader, bộ điều
+khiển giữ vị trí encoder và hủy bám. Sau khi encoder có dữ liệu lại, nhấn
+**Enter** một lần để bật bám từ dáng hiện tại.
+
+Launch chạy với `terminal_enter:=false` hoặc từ môi trường không có terminal
+vẫn có thể dùng service `enable_following`.
 
 ```bash
 ros2 service call /leader_follower/enable_following std_srvs/srv/SetBool '{data: true}'

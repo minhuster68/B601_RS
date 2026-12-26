@@ -50,7 +50,8 @@ def setup(context):
             raise RuntimeError(f'SocketCAN {interface} is absent or DOWN. Connect the adapter and bring up CAN.')
 
     builder = runpy.run_path(str(hardware_share / 'tools' / 'hardware_description.py'))
-    root = ET.fromstring(builder['_build_description'](description_share, motors, not control))
+    root = ET.fromstring(builder['_build_description'](
+        description_share, motors, not control, gravity_mode=value('gravity_mode')))
     controls = root.find('ros2_control')
     if mock:
         controls.find('hardware/plugin').text = 'mock_components/GenericSystem'
@@ -106,7 +107,8 @@ def setup(context):
     ]
     if control:
         actions.append(Node(package=PACKAGE, executable='leader_follower.py', namespace=NAMESPACE, output='screen',
-                            parameters=[{'lower': lower, 'upper': upper}]))
+                            parameters=[{'lower': lower, 'upper': upper,
+                                         'terminal_enter': value('terminal_enter') == 'true'}]))
     if value('rviz') == 'true':
         actions.append(Node(package='rviz2', executable='rviz2', namespace=NAMESPACE,
                             arguments=['-d', str(description_share / 'rviz' / 'rs.rviz')],
@@ -121,10 +123,14 @@ def generate_launch_description():
         DeclareLaunchArgument('mode', default_value='monitor', choices=['monitor', 'control']),
         DeclareLaunchArgument('mock', default_value='false', choices=['true', 'false']),
         DeclareLaunchArgument('rviz', default_value='true', choices=['true', 'false']),
+        DeclareLaunchArgument('terminal_enter', default_value='true', choices=['true', 'false'],
+                              description='Toggle following with Enter in the launch terminal in control mode.'),
         DeclareLaunchArgument('port', default_value='/dev/ttyUSB0'),
         DeclareLaunchArgument('baud', default_value='1000000'),
         DeclareLaunchArgument('calibration', default_value=str(share / 'config' / 'leader_calibration.json')),
         DeclareLaunchArgument('motors_file', default_value=str(hardware / 'config' / 'motors.yaml')),
+        DeclareLaunchArgument('gravity_mode', default_value='config', choices=['config', 'off', 'preview', 'on'],
+                              description='Override URDF gravity compensation mode from motors.yaml.'),
         DeclareLaunchArgument('arm_speed', default_value='hardware',
                               description='Use motor limits or set a lower arm speed limit in rad/s.'),
         DeclareLaunchArgument('gripper_speed', default_value='hardware',

@@ -4,7 +4,7 @@ Package `rebot_arm_rs_hardware` dùng `can0` qua Linux SocketCAN. Ba lớp:
 
 - `socket_can`: RX không chặn, TX có pacing/chờ ngắn có hạn, lọc host ID và báo lỗi bus/controller.
 - `robstride_protocol`: codec protocol private CAN mở rộng của RobStride.
-- `rs_system`: plugin `ros2_control`, đọc encoder, điều khiển CSP và xử lý mimic.
+- `rs_system`: plugin `ros2_control`, đọc encoder, điều khiển MIT hoặc CSP và xử lý mimic.
 
 Launch ứng dụng đã chuyển sang package `rebot_arm_moveit`; driver không phụ thuộc
 MoveIt. Teleop Quest/preview encoder nằm trong `rebot_arm_teleop_quest`.
@@ -14,7 +14,7 @@ Các chế độ của launch MoveIt:
 | Launch | Hoạt động |
 | --- | --- |
 | `mode:=monitor` (mặc định) | Chỉ đọc position/velocity; phát `/joint_states`, TF; MoveIt không được thực thi quỹ đạo |
-| `mode:=control` | Kích hoạt motor ở CSP, nhận quỹ đạo từ arm/gripper controller |
+| `mode:=control` | Kích hoạt motor theo `control_mode` trong `motors.yaml`, mặc định MIT |
 
 ## Build
 
@@ -181,12 +181,57 @@ ros2 launch rebot_arm_moveit hardware.launch.py mode:=control motors_file:=/abso
 ```
 
 Chế độ này thực sự enable motor và cho phép **Plan & Execute**. Trạng thái
-ban đầu lấy từ encoder; giới hạn tốc độ, dòng và CAN watchdog được ghi và
-đọc kiểm tra trước khi enable. Motor/firmware không hỗ trợ CSP hoặc các
-register tương ứng sẽ làm activation thất bại. Khi lỗi, driver thử stop các
+ban đầu lấy từ encoder. Driver ghi và đọc kiểm tra mode, cấu hình tốc độ,
+dòng và CAN watchdog trước khi enable. Khi lỗi, driver thử stop các
 motor nó đã enable và không tự bật lại. Dừng torque có thể làm tay rơi nếu
 không được đỡ; firmware watchdog và dừng khẩn phần cứng cần được kiểm tra
 trên robot thực tế. Chi tiết wire format và lifecycle: [`PROTOCOL.md`](PROTOCOL.md).
+
+Quest, leader–follower và MoveIt dùng chung driver và cấu hình
+[`motors.yaml`](config/motors.yaml). Ở `control_mode: mit`, sáu khớp tay nhận
+góc đích cùng `mit_kp`, `mit_kd` tham khảo từ [LeRobot B601-RS](https://github.com/huggingface/lerobot/blob/main/src/lerobot/robots/rebot_b601_follower/motor_family.py).
+Driver giới hạn thành phần mô-men do sai số góc dựa trên encoder mới nhất.
+Kẹp giới hạn mô-men PD gửi từ máy tính ở 3,5 N·m khi đang chạy và 1,0 N·m khi
+gần đứng yên. Firmware của kẹp áp dụng riêng hệ số damping `mit_motor_damping: 1.5`.
+Với Quest, đích kẹp đi theo phản hồi encoder khi gặp vật cản để lực kẹp được
+duy trì mà sai số vị trí kẹp không làm ngắt chuyển động của sáu khớp tay.
+Đổi `control_mode` thành `csp` và chạy lại launch để dùng vòng vị trí CSP.
+
+## Chỉnh gain MIT từng khớp
+
+Mở phiên chỉnh gain riêng sau khi đã dừng Quest, leader–follower và MoveIt.
+Launch mặc định dùng mô phỏng `ros2_control`. Thêm `hardware:=true` để dùng robot
+thật. Khi đó launch bật mô-men và giữ tư thế encoder hiện tại. Đỡ tay robot
+trước lần thử thật vì tay có thể tụt khi giảm gain hoặc khi mất mô-men.
+
+```bash
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+ros2 launch rebot_arm_rs_hardware mit_tune.launch.py
+```
+
+Mở công cụ trong terminal khác đã source cùng workspace.
+
+```bash
+ros2 run rebot_arm_rs_hardware mit_tune.py
+```
+
+- `show` hiển thị gain, vị trí encoder và sai số bám của cả bảy khớp.
+- `select 1` tới `select 6` chọn khớp tay, `select 7` chọn kẹp.
+- `gain 12 2.5` đặt Kp và Kd cho khớp đã chọn. Driver thay đổi gain dần trên robot thật.
+- `test 1` chạy một hành trình chậm, giữ đích một giây rồi quay về mốc ban đầu.
+  Biên độ tính bằng độ cho tay và mm mỗi ngón cho kẹp, tối đa 2 đơn vị. Dùng
+  `test -1` để thử chiều âm. Công cụ in sai số RMS, sai số đỉnh, độ vượt đích,
+  sai số khi giữ đích và sai số khi về mốc.
+- `save` lưu gain của khớp đang chọn vào `motors.yaml`. `restore` áp dụng lại
+  gain đã lưu của khớp đó.
+- `quit` đóng công cụ. Launch tiếp tục giữ robot. Dừng launch sẽ tắt mô-men.
+
+Để dùng một file khác, truyền cùng đường dẫn cho `motors_file:=...` ở launch
+và `--motors-file ...` ở công cụ. Lệnh thử chạy trong không gian khớp với giới
+hạn của driver. Hãy chừa khoảng trống quanh tay trước khi chạy trên robot thật.
+
+## Chẩn đoán khi khởi chạy
 
 Nếu `ros2 control list_controllers` liên tục chờ dịch vụ, xem log của
 `ros2_control_node` trước: phần cứng có thể đã thất bại khi configure/activate,
@@ -217,8 +262,7 @@ colcon test-result --verbose
 
 Test dùng transport/motor giả, không mở `can0` và không gửi frame tới robot.
 Phải xác minh thêm với motor/firmware thật trước khi coi driver đã được kiểm
-chứng trên phần cứng. Giới hạn còn lại: chỉ CSP position; chưa MIT/torque,
-gravity compensation, gravity-safe parking, tự homing hoặc force control của kẹp.
+chứng trên phần cứng.
 
 Kiểm thử tích hợp SocketCAN tùy chọn, cần Linux hỗ trợ user/network namespace,
 `vcan`, và dependency MoveIt đã cài. Script tạo CAN ảo cùng 7 motor giả trong
@@ -230,10 +274,8 @@ ROS_DOMAIN_ID=189 ROS_LOCALHOST_ONLY=1 unshare --user --map-root-user --net \
 ```
 
 Không chạy script trực tiếp trên bus thật. Script từ chối nếu vẫn nhìn thấy
-`can0` của host. Các kiểm thử C++/Python đều qua; kiểm thử tích hợp trên Linux
-vcan qua cả 4 mục tiêu Plan & Execute sau bản sửa TX và chu kỳ khởi động,
-mimic, đọc kiểm tra CSP/watchdog và stop các motor giả khi tắt. Đây vẫn là
-kiểm thử với motor giả, chưa xác minh trên motor RS thực tế.
+`can0` của host. Nó kiểm tra đọc lại mode và watchdog, mimic, bốn mục tiêu
+Plan & Execute và lệnh stop các motor giả khi tắt.
 
 ### Monitor: lỗi CAN và MoveIt khởi tạo (2026-11-20)
 

@@ -60,6 +60,44 @@ can_frame write_u8(uint8_t host, uint8_t motor, uint16_t index, uint8_t value)
   return write_u32(host, motor, index, value);
 }
 
+MitLimits mit_limits(std::string_view model)
+{
+  if (model == "RS06") {return {50.0f, 36.0f, 5000.0f, 100.0f};}
+  if (model == "RS00") {return {33.0f, 14.0f, 500.0f, 5.0f};}
+  throw std::invalid_argument("Unsupported RobStride MIT motor model: " + std::string(model));
+}
+
+can_frame mit_command(
+  uint8_t motor, const MitLimits & limits, float position, float velocity, float kp, float kd,
+  float torque)
+{
+  const auto encode_signed = [](float value, float max) {
+      if (!std::isfinite(value) || std::abs(value) > max) {
+        throw std::invalid_argument("MIT signed command field outside motor range");
+      }
+      return static_cast<uint16_t>((value / max + 1.0f) * 32767.0f);
+    };
+  const auto encode_gain = [](float gain, float max) {
+      if (!std::isfinite(gain) || gain < 0 || gain > max) {
+        throw std::invalid_argument("MIT gain outside motor range");
+      }
+      return static_cast<uint16_t>((gain / max) * 65535.0f);
+    };
+  if (motor == 0) {throw std::invalid_argument("MIT motor ID must be nonzero");}
+  const auto feedforward = encode_signed(torque, limits.torque);
+  can_frame frame{};
+  frame.can_id = CAN_EFF_FLAG | (1u << 24) | (uint32_t(feedforward) << 8) | motor;
+  frame.can_dlc = 8;
+  const std::array<uint16_t, 4> fields{
+    encode_signed(position, limits.position), encode_signed(velocity, limits.velocity),
+    encode_gain(kp, limits.kp), encode_gain(kd, limits.kd)};
+  for (std::size_t i = 0; i < fields.size(); ++i) {
+    frame.data[2 * i] = fields[i] >> 8;
+    frame.data[2 * i + 1] = fields[i] & 0xFF;
+  }
+  return frame;
+}
+
 can_frame enable(uint8_t host, uint8_t motor) {return make_frame(3, host, motor);}
 can_frame stop(uint8_t host, uint8_t motor) {return make_frame(4, host, motor);}
 

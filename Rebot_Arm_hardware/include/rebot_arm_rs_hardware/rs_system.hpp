@@ -2,6 +2,7 @@
 
 #include "rebot_arm_rs_hardware/robstride_protocol.hpp"
 #include "rebot_arm_rs_hardware/socket_can.hpp"
+#include <rebot_arm_gravity_compensation/gravity_model.hpp>
 
 #include <hardware_interface/system_interface.hpp>
 #include <chrono>
@@ -42,9 +43,15 @@ private:
     double direction{}, motor_zero{}, joint_zero{}, scale{};
     double lower{}, upper{}, velocity{}, tracking_error{}, current{};
     double motor_position{}, last_sent{};
+    double mit_kp{}, mit_kd{}, mit_torque_limit{};
+    double mit_motor_damping{};
+    double requested_kp{}, requested_kd{};
+    double gravity_torque{}, gravity_feedforward{};
+    std::optional<double> mit_hold_torque_limit;
+    protocol::MitLimits mit_limits{};
     Clock::time_point position_at{}, velocity_at{}, status_at{}, clamp_warning_at{};
     uint8_t mode{};
-    bool owned{false}, position_clamped{false};
+    bool owned{false}, position_clamped{false}, gravity_axis{false};
     double to_joint(double angle) const;
     double to_motor(double position) const;
   };
@@ -56,12 +63,15 @@ private:
   bool fresh() const;
   void wait_for_states();
   void verify(const Motor &, const can_frame &, uint16_t index, uint32_t expected);
+  void send_target(Motor &, double target);
   void stop_owned() noexcept;
   void close() noexcept;
   void fail(const std::string & reason) noexcept;
   void update_mimics();
+  void update_gravity();
 
   std::unique_ptr<CanTransport> bus_;
+  std::unique_ptr<rebot_arm_gravity_compensation::GravityModel> gravity_model_;
   std::vector<Motor> motors_;
   std::vector<Mimic> mimics_;
   std::vector<double> positions_, velocities_, commands_;
@@ -69,6 +79,9 @@ private:
   std::string interface_;
   uint8_t host_{253};
   bool read_only_{true}, calibrated_{false}, active_{false}, faulted_{false};
+  bool mit_{false}, mit_tuning_{false};
+  bool gravity_enabled_{false};
+  double gravity_scale_{0.25}, gravity_ramp_s_{2.0};
   bool first_write_{false};
   double feedback_timeout_{0.15}, startup_timeout_{2}, poll_period_{0.02};
   double max_control_period_{0.05};

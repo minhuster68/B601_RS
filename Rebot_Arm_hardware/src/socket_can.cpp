@@ -5,8 +5,10 @@
 #include <net/if.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <cerrno>
+#include <cstddef>
 #include <cstring>
 #include <stdexcept>
 #include <system_error>
@@ -43,6 +45,18 @@ void SocketCan::open(const std::string & interface, uint8_t host_id)
     if (!(request.ifr_flags & IFF_UP)) {
       throw std::runtime_error("SocketCAN interface " + interface + " is DOWN");
     }
+    if (exclusive_control_) {
+      // Abstract sockets are scoped to the network namespace and released on exit.
+      const std::string name = "b601_rs.control." + std::to_string(index);
+      sockaddr_un lock{};
+      lock.sun_family = AF_UNIX;
+      std::memcpy(lock.sun_path + 1, name.data(), name.size());
+      control_lock_ = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+      checked(control_lock_ >= 0, "SocketCAN control lock socket");
+      checked(::bind(control_lock_, reinterpret_cast<sockaddr *>(&lock),
+        offsetof(sockaddr_un, sun_path) + 1 + name.size()) == 0,
+        "SocketCAN interface already reserved or cannot reserve exclusive motor control");
+    }
     can_filter filter{};
     filter.can_id = CAN_EFF_FLAG | host_id;
     filter.can_mask = CAN_EFF_FLAG | CAN_RTR_FLAG | 0xFF;
@@ -68,7 +82,9 @@ void SocketCan::open(const std::string & interface, uint8_t host_id)
 void SocketCan::close() noexcept
 {
   if (fd_ >= 0) {::close(fd_);}
+  if (control_lock_ >= 0) {::close(control_lock_);}
   fd_ = -1;
+  control_lock_ = -1;
   last_sent_ = {};
 }
 

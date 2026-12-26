@@ -97,7 +97,7 @@ class Kinematics:
 class TeleopPolicy:
     def __init__(self, kin, timeout=.3, feedback_timeout=.15, live=False,
                  acceleration=.5, gripper_acceleration=.03, margin=.02,
-                 rotation_mode='fixed'):
+                 rotation_mode='fixed', compliant_gripper=False):
         if rotation_mode not in ('fixed', 'rpy'):
             raise ValueError('rotation_mode must be fixed or rpy')
         if min(timeout, feedback_timeout, acceleration, gripper_acceleration, margin) <= 0:
@@ -108,6 +108,7 @@ class TeleopPolicy:
         self.acceleration = np.array([acceleration] * 6 + [gripper_acceleration])
         self.margin = margin
         self.rotation_mode = rotation_mode
+        self.compliant_gripper = compliant_gripper
         self.hand_rotation = None
         self.measured = self.command = None
         self.speed = np.zeros(7)
@@ -294,6 +295,8 @@ class TeleopPolicy:
                 self.status = 'SOFT_LIMIT_OR_IK'
                 base, base_rotation = self.kin.fk(self.command)
                 for fraction in [.5, .25, .125, .0625]:
+                    if self.kin.last_ik_diagnostic['reason'] == 'IK_BACKEND_ERROR':
+                        break
                     partial_rotation = self.rotation
                     if self.rotation_mode == 'rpy':
                         partial_rotation = pin.exp3(fraction * pin.log3(target_rotation @ base_rotation.T)) @ base_rotation
@@ -302,6 +305,10 @@ class TeleopPolicy:
                     if solved is not None:
                         self.diagnostic['accepted_fraction'] = fraction
                         break
+                if solved is None and self.kin.last_ik_diagnostic['reason'] == 'IK_BACKEND_ERROR':
+                    self.diagnostic = dict(self.kin.last_ik_diagnostic)
+                    self._disconnect('IK_BACKEND_ERROR')
+                    return self.command.copy()
                 self.diagnostic['response'] = ('partial_target' if solved is not None
                                                else 'hold_previous_target')
             else:
@@ -318,6 +325,12 @@ class TeleopPolicy:
             desired[6] = 0.
         elif not self.home_gripper_hold:
             desired[6] = min(.04, self.kin.upper[6]) if self.trigger else self.kin.lower[6]
+        if self.compliant_gripper:
+            # Limit the lead of the position request while the torque-limited
+            # gripper catches up or is blocked by an object.
+            lead = .25 * self.kin.tracking[6]
+            measured = self.measured[6]
+            desired[6] = np.clip(desired[6], measured - lead, measured + lead)
         # Braking-distance speed envelope plus acceleration and hard position bounds.
         delta = desired - self.command
         limit_speed = np.minimum(self.kin.velocity, np.sqrt(2 * self.acceleration * np.abs(delta)))

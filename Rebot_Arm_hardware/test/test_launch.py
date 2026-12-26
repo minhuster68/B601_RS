@@ -77,6 +77,27 @@ def test_control_needs_calibration_and_has_seven_motor_commands(description):
     assert control.find("hardware/param[@name='read_only']").text == "false"
 
 
+def test_gravity_preview_exposes_arm_estimates_and_cannot_enable_torque(description):
+    configuration = config()
+    configuration["gravity_mode"] = "on"
+    control = build(description, configuration, True).find("ros2_control")
+    assert control.findtext("hardware/param[@name='gravity_mode']") == "preview"
+    joints = [joint.get("name") for joint in control.findall("joint")
+              if joint.find("state_interface[@name='gravity_torque']") is not None]
+    assert joints == [f"joint{i}" for i in range(1, 7)]
+    assert not control.findall(".//command_interface")
+
+
+def test_gravity_feedforward_requires_mit_and_valid_scale(description):
+    configuration = config()
+    configuration.update(calibration_confirmed=True, control_mode="csp", gravity_mode="on")
+    with pytest.raises(ValueError, match="requires MIT control"):
+        build(description, configuration, False)
+    configuration.update(control_mode="mit", gravity_scale=1.1)
+    with pytest.raises(ValueError, match="gravity_scale"):
+        build(description, configuration, False)
+
+
 @pytest.mark.parametrize("change", ["duplicate_id", "host_collision", "bad_direction", "missing_scale", "wide_limits", "zero_current"])
 def test_invalid_motor_configuration_is_rejected(description, change):
     configuration = config()

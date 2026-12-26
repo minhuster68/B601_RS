@@ -208,6 +208,103 @@ float target(const can_frame & frame)
 }
 }  // namespace
 
+TEST(Protocol, PrivateMitMatchesMotorBridgeForRs06AndRs00)
+{
+  const auto rs06 = p::mit_limits("RS06");
+  const auto rs00 = p::mit_limits("RS00");
+  const auto shoulder = p::mit_command(1, rs06, 1.5f, 0, 50, 3, 0);
+  const auto wrist = p::mit_command(4, rs00, -1.5f, 0, 50, 5, 0);
+  const auto gripper = p::mit_command(7, rs00, 0, 0, 0, 0, -1);
+  EXPECT_EQ(shoulder.can_id, 0x817fff01u);
+  EXPECT_EQ(wrist.can_id, 0x817fff04u);
+  EXPECT_EQ(gripper.can_id, 0x8176da07u);
+  EXPECT_EQ(shoulder.can_dlc, 8);
+  const std::array<uint8_t, 8> shoulder_bytes{0x8f, 0x46, 0x7f, 0xff, 0x02, 0x8f, 0x07, 0xae};
+  const std::array<uint8_t, 8> wrist_bytes{0x70, 0xb7, 0x7f, 0xff, 0x19, 0x99, 0xff, 0xff};
+  EXPECT_TRUE(std::equal(shoulder_bytes.begin(), shoulder_bytes.end(), shoulder.data));
+  EXPECT_TRUE(std::equal(wrist_bytes.begin(), wrist_bytes.end(), wrist.data));
+  EXPECT_THROW(p::mit_command(1, rs00, 0, 0, 50, 10, 0), std::invalid_argument);
+  EXPECT_THROW(p::mit_command(1, rs06, 13, 0, 50, 3, 0), std::invalid_argument);
+}
+
+TEST(Driver, MitStartsAtFeedbackAndStopsWhenFeedbackIsStale)
+{
+  TestSystem system;
+  auto hardware = info(false, 1);
+  hardware.hardware_parameters["control_mode"] = "mit";
+  auto & joint = hardware.joints[0].parameters;
+  joint["model"] = "RS06";
+  joint["mit_kp"] = "50";
+  joint["mit_kd"] = "3";
+  joint["mit_torque_limit_nm"] = "11";
+  ASSERT_EQ(system.on_init(hardware), Callback::SUCCESS);
+  ASSERT_EQ(system.on_configure(rclcpp_lifecycle::State{}), Callback::SUCCESS);
+  ASSERT_EQ(system.on_activate(rclcpp_lifecycle::State{}), Callback::SUCCESS);
+  const auto & frames = system.fake->sent;
+  EXPECT_EQ(system.fake->motors.at(1).registers.count(p::kRunMode), 1u);
+  EXPECT_EQ(system.fake->motors.at(1).registers.at(p::kRunMode), p::kMitMode);
+  EXPECT_TRUE(std::none_of(frames.begin(), frames.end(), is_target));
+  const auto mit = std::find_if(frames.begin(), frames.end(), [](const auto & frame) {
+      return is_type(frame, 1);
+    });
+  ASSERT_NE(mit, frames.end());
+  ASSERT_NE(mit, frames.begin());
+  EXPECT_TRUE(is_type(*std::prev(mit), 3));
+  EXPECT_EQ(mit->data[0], 0x8f);
+  EXPECT_EQ(mit->data[1], 0x46);
+
+  auto commands = system.export_command_interfaces();
+  ASSERT_EQ(commands.size(), 1u);
+  commands[0].set_value(1.0);
+  const auto period = rclcpp::Duration::from_seconds(0.02);
+  ASSERT_EQ(system.write(rclcpp::Time{}, period), Return::OK);
+  const auto expected = p::mit_command(1, p::mit_limits("RS06"), 1.504f, 0, 50, 3, 0);
+  EXPECT_TRUE(std::equal(expected.data, expected.data + 8, frames.back().data));
+  system.fake->velocity_replies = false;
+  system.offset += std::chrono::milliseconds(160);
+  EXPECT_EQ(system.read(rclcpp::Time{}, period), Return::ERROR);
+  EXPECT_TRUE(is_type(frames.back(), 4));
+  EXPECT_FALSE(system.fake->motors.at(1).running);
+}
+
+TEST(Driver, MitTuningRampsGainsAndIgnoresInvalidValuesWhileHolding)
+{
+  TestSystem system;
+  auto hardware = info(false, 1);
+  hardware.hardware_parameters["control_mode"] = "mit";
+  hardware.hardware_parameters["mit_tuning"] = "true";
+  auto & joint = hardware.joints[0];
+  joint.parameters["model"] = "RS06";
+  joint.parameters["mit_kp"] = "20";
+  joint.parameters["mit_kd"] = "3";
+  joint.parameters["mit_torque_limit_nm"] = "11";
+  for (const auto & gain : {"mit_kp", "mit_kd"}) {
+    joint.command_interfaces.push_back(interface(gain));
+    joint.state_interfaces.push_back(interface(gain));
+  }
+  ASSERT_EQ(system.on_init(hardware), Callback::SUCCESS);
+  ASSERT_EQ(system.on_configure(rclcpp_lifecycle::State{}), Callback::SUCCESS);
+  ASSERT_EQ(system.on_activate(rclcpp_lifecycle::State{}), Callback::SUCCESS);
+  auto commands = system.export_command_interfaces();
+  auto states = system.export_state_interfaces();
+  ASSERT_EQ(commands.size(), 3u);
+  ASSERT_EQ(states.size(), 6u);
+  ASSERT_EQ(commands[1].get_name(), "joint1/mit_kp");
+  ASSERT_EQ(commands[2].get_name(), "joint1/mit_kd");
+  commands[1].set_value(10.);
+  commands[2].set_value(2.);
+  const auto period = rclcpp::Duration::from_seconds(.02);
+  ASSERT_EQ(system.write(rclcpp::Time{}, period), Return::OK);
+  EXPECT_DOUBLE_EQ(states[4].get_value(), 19.8);
+  EXPECT_DOUBLE_EQ(states[5].get_value(), 2.96);
+  commands[1].set_value(std::numeric_limits<double>::quiet_NaN());
+  commands[2].set_value(200.);
+  ASSERT_EQ(system.write(rclcpp::Time{}, period), Return::OK);
+  EXPECT_DOUBLE_EQ(states[4].get_value(), 19.8);
+  EXPECT_DOUBLE_EQ(states[5].get_value(), 2.96);
+  EXPECT_TRUE(system.fake->motors.at(1).running);
+}
+
 TEST(Protocol, VendorReadExampleAndKnownFloatBytes)
 {
   const auto frame = p::read_parameter(0xFD, 0x7F, 0x701E);

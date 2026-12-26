@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <string_view>
 
 namespace rebot_arm_rs_hardware::protocol
 {
@@ -14,7 +15,14 @@ constexpr uint16_t kCurrentLimit = 0x7018;
 constexpr uint16_t kPosition = 0x7019;
 constexpr uint16_t kVelocity = 0x701B;
 constexpr uint16_t kCanTimeout = 0x7028;
+constexpr uint8_t kMitMode = 0;
 constexpr uint8_t kCspMode = 5;
+
+struct MitLimits
+{
+  static constexpr float position = 12.566370614359172f;  // 4 pi radians
+  float velocity, torque, kp, kd;
+};
 
 struct Reply
 {
@@ -33,6 +41,10 @@ can_frame read_parameter(uint8_t host, uint8_t motor, uint16_t index);
 can_frame write_float(uint8_t host, uint8_t motor, uint16_t index, float value);
 can_frame write_u32(uint8_t host, uint8_t motor, uint16_t index, uint32_t value);
 can_frame write_u8(uint8_t host, uint8_t motor, uint16_t index, uint8_t value);
+MitLimits mit_limits(std::string_view model);
+can_frame mit_command(
+  uint8_t motor, const MitLimits & limits, float position, float velocity, float kp, float kd,
+  float torque);
 can_frame enable(uint8_t host, uint8_t motor);
 can_frame stop(uint8_t host, uint8_t motor);
 std::optional<Reply> decode(const can_frame & frame, uint8_t host);

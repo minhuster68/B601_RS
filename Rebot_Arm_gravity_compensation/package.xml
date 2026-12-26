@@ -1,0 +1,14 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>rebot_arm_gravity_compensation</name>
+  <version>0.1.0</version>
+  <description>URDF-based gravity compensation for B601-RS.</description>
+  <maintainer email="minhvuviet20051311123456789@gmail.com">minhuster68</maintainer>
+  <license>Apache-2.0</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>ament_index_cpp</depend>
+  <depend>kdl_parser</depend>
+  <depend>orocos_kdl</depend>
+  <exec_depend>rebot_arm_rs_description</exec_depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>

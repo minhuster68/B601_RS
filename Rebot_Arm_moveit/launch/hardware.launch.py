@@ -1,4 +1,4 @@
-"""B601-RS real encoder monitoring or CSP execution through SocketCAN."""
+"""B601-RS real encoder monitoring or motor control through SocketCAN."""
 
 import math
 from pathlib import Path
@@ -13,10 +13,10 @@ from launch_ros.actions import Node
 import yaml
 
 
-def _build_description(description_share, moveit_share, config, read_only):
+def _build_description(description_share, moveit_share, config, read_only, gravity_mode=None):
     hardware_share = Path(get_package_share_directory("rebot_arm_rs_hardware"))
     builder = runpy.run_path(str(hardware_share / "tools" / "hardware_description.py"))
-    return builder["_build_description"](description_share, config, read_only)
+    return builder["_build_description"](description_share, config, read_only, gravity_mode=gravity_mode)
 
 
 def _setup(context):
@@ -28,12 +28,15 @@ def _setup(context):
     use_moveit = LaunchConfiguration("moveit").perform(context) == "true"
     use_rviz = LaunchConfiguration("rviz").perform(context) == "true"
     # Validation completes before any ROS nodes or CAN sockets are started.
-    description = {"robot_description": _build_description(description_share, moveit_share, config, read_only)}
+    gravity_mode = LaunchConfiguration("gravity_mode").perform(context)
+    description = {"robot_description": _build_description(
+        description_share, moveit_share, config, read_only, gravity_mode)}
     controllers = ["joint_state_broadcaster"]
     if not read_only:
         controllers.extend(["arm_controller", "gripper_controller"])
+    status = "READ-ONLY monitoring" if read_only else f"{config.get('control_mode', 'csp').upper()} CONTROL"
     actions = [
-        LogInfo(msg=f"SocketCAN {config['can_interface']}: {'READ-ONLY monitoring' if read_only else 'CSP CONTROL'}"),
+        LogInfo(msg=f"SocketCAN {config['can_interface']}: {status}"),
         Node(package="robot_state_publisher", executable="robot_state_publisher", parameters=[description]),
         Node(package="controller_manager", executable="ros2_control_node", output="screen",
              parameters=[str(moveit_share / "config" / "ros2_controllers.yaml")],
@@ -82,7 +85,9 @@ def generate_launch_description():
         DeclareLaunchArgument("motors_file", default_value=str(share / "config" / "motors.yaml"),
                               description="YAML with actual motor IDs, calibration and limits."),
         DeclareLaunchArgument("mode", default_value="monitor", choices=["monitor", "control"],
-                              description="Read-only encoder monitoring or calibrated CSP motor control."),
+                              description="Read-only encoder monitoring or calibrated motor control."),
+        DeclareLaunchArgument("gravity_mode", default_value="config", choices=["config", "off", "preview", "on"],
+                              description="Override URDF gravity compensation mode from motors.yaml."),
         DeclareLaunchArgument("moveit", default_value="true", choices=["true", "false"],
                               description="Run MoveIt; trajectory execution is disabled in monitor mode."),
         DeclareLaunchArgument("rviz", default_value="true", choices=["true", "false"],

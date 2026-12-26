@@ -21,6 +21,7 @@ import yaml
 
 from rebot_arm_teleop_quest.msg import TeleopCommand
 from teleop_core import Kinematics, TeleopPolicy, NAMES
+from frax_kinematics import FraxKinematics
 
 
 class QuestHardware(Node):
@@ -32,17 +33,27 @@ class QuestHardware(Node):
         hardware = Path(get_package_share_directory('rebot_arm_rs_hardware'))
         description = Path(get_package_share_directory('rebot_arm_rs_description'))
         motors = yaml.safe_load(Path(param('motors_file', str(hardware / 'config/motors.yaml'))).read_text())
-        self.kin = Kinematics(description / 'urdf/ReBot_Arm_RS.urdf', motors)
+        urdf = description / 'urdf/ReBot_Arm_RS.urdf'
         self.live = param('publish_commands', False)
         self.rate = param('rate_hz', 50.)
         if not 10 <= self.rate <= 100:
             raise ValueError('rate_hz must be in [10,100]')
         rotation_mode = param('rotation_mode', 'fixed')
+        ik_backend = param('ik_backend', 'pinocchio')
+        frax_python = param('frax_python', str(Path.home() / '.local/share/b601_rs/frax-ik/bin/python'))
+        if ik_backend == 'frax':
+            self.get_logger().info('Compiling the FRAX IK solver in its Python environment.')
+            self.kin = FraxKinematics(urdf, motors, frax_python)
+        elif ik_backend == 'pinocchio':
+            self.kin = Kinematics(urdf, motors)
+        else:
+            raise ValueError(f'Unknown Quest IK backend: {ik_backend}')
         self.policy = TeleopPolicy(self.kin, timeout=param('input_timeout_s', .3),
             feedback_timeout=motors['feedback_timeout_s'], live=self.live,
             acceleration=param('acceleration_rad_s2', .5),
             gripper_acceleration=param('gripper_acceleration_m_s2', .03),
-            margin=param('soft_margin_rad', .02), rotation_mode=rotation_mode)
+            margin=param('soft_margin_rad', .02), rotation_mode=rotation_mode,
+            compliant_gripper=self.live and motors.get('control_mode') == 'mit')
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
                          durability=DurabilityPolicy.VOLATILE)
         self.create_subscription(JointState, '/joint_states', self.feedback, qos)
@@ -62,6 +73,7 @@ class QuestHardware(Node):
         self.last_diagnostic_warning = -float('inf')
         self.previous_diagnostic_reason = None
         self.create_timer(1 / self.rate, self.update)
+        self.get_logger().info(f'Quest IK backend: {ik_backend}')
         self.get_logger().info('CONTROL publication enabled. Rotation: ' + rotation_mode if self.live else
                                'PREVIEW ONLY: no motor command publisher. Release grip once, then hold to teleop. Rotation: ' + rotation_mode)
 
@@ -159,15 +171,19 @@ class QuestHardware(Node):
 
 def main():
     rclpy.init()
-    node = QuestHardware()
+    node = None
     try:
+        node = QuestHardware()
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         # No torque disable on shutdown. The controller has its own timeout.
         signal.signal(signal.SIGINT, signal.SIG_IGN)
-        node.destroy_node()
+        if node is not None:
+            if isinstance(node.kin, FraxKinematics):
+                node.kin.close()
+            node.destroy_node()
         rclpy.try_shutdown()
 
 

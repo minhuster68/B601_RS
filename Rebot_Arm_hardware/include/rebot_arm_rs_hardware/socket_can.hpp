@@ -22,6 +22,7 @@ public:
 class SocketCan : public CanTransport
 {
 public:
+  explicit SocketCan(bool exclusive_control = false) : exclusive_control_(exclusive_control) {}
   ~SocketCan() override;
   void open(const std::string & interface, uint8_t host_id) override;
   void close() noexcept override;
@@ -31,7 +32,8 @@ protected:
   // One nonblocking syscall, separated to exercise TX congestion without CAN hardware.
   virtual ssize_t transmit(const can_frame & frame);
 private:
-  int fd_{-1};
+  bool exclusive_control_;
+  int fd_{-1}, control_lock_{-1};
   std::chrono::steady_clock::time_point last_sent_{};
 };
 }  // namespace rebot_arm_rs_hardware

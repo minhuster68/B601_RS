@@ -2,6 +2,7 @@
 """Stream relative leader motion to the follower after the operator enables it."""
 
 import math
+import os
 import time
 
 from controller_manager_msgs.srv import ListControllers
@@ -46,6 +47,43 @@ class LeaderFollower(Node):
         self.create_service(SetBool, 'enable_following', self.set_following)
         self.create_timer(0.25, self.check_controller)
         self.create_timer(0.01, self.update_command)
+        self.terminal = None
+        if self.declare_parameter('terminal_enter', False).value:
+            try:
+                # ros2 launch uses pipes for child stdin. Use its controlling
+                # terminal without changing terminal modes or blocking callbacks.
+                self.terminal = os.open('/dev/tty', os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            except OSError:
+                self.get_logger().info('Không có terminal tương tác. Có thể dùng service enable_following.')
+            else:
+                self.terminal_timer = self.create_timer(0.05, self.check_enter)
+                self.get_logger().info('Bám đang tắt. Nhấn Enter trong terminal này để bật hoặc tắt bám.')
+
+    def check_enter(self):
+        try:
+            if os.tcgetpgrp(self.terminal) != os.getpgrp():
+                return
+            line = os.read(self.terminal, 4096)
+        except BlockingIOError:
+            return
+        except OSError:
+            self.terminal_timer.cancel()
+            os.close(self.terminal)
+            self.terminal = None
+            return
+        if line == b'\n':
+            request = SetBool.Request(data=self.target is None)
+            response = self.set_following(request, SetBool.Response())
+            if response.success:
+                self.get_logger().info('Đã bật bám.' if request.data else 'Đã tắt bám, follower giữ vị trí.')
+            else:
+                self.get_logger().warning(f'Chưa bật bám được. {response.message}')
+
+    def destroy_node(self):
+        if self.terminal is not None:
+            os.close(self.terminal)
+            self.terminal = None
+        return super().destroy_node()
 
     def check_controller(self):
         if not self.controller_check.service_is_ready():
@@ -84,9 +122,21 @@ class LeaderFollower(Node):
             if not self.fresh(self.leader) or not self.fresh(sample):
                 self.hold('Leader stream interrupted. Re-enable to resume.')
             else:
-                motion = tuple(value - previous for value, previous in zip(sample[0], self.leader[0]))
-                if any(abs(delta) > limit for delta, limit in zip(motion, MAX_SAMPLE_STEP)):
-                    self.hold('Leader encoder jumped between samples. Check joint travel and re-enable.')
+                raw_steps = tuple(value - previous for value, previous in zip(sample[0], self.leader[0]))
+                # The leader reports arm angles wrapped around each calibrated zero.
+                # Use the shortest angular step across that cut. Gripper positions are linear.
+                motion = tuple(math.remainder(step, math.tau) if name in ARM_JOINTS and math.isfinite(step)
+                               else step for name, step in zip(JOINTS, raw_steps))
+                jumped = [
+                    f'{name} step={step:+.4f}, raw={raw:+.4f}, limit={limit:.4f} '
+                    f'{"m per finger" if name == GRIPPER_JOINT else "rad"}'
+                    for name, step, raw, limit in zip(JOINTS, motion, raw_steps, MAX_SAMPLE_STEP)
+                    if abs(step) > limit
+                ]
+                if jumped:
+                    gap_ms = (sample[1] - self.leader[1]).nanoseconds / 1e6
+                    self.hold(f'Leader encoder jumped between samples ({gap_ms:.1f} ms): '
+                              f'{"; ".join(jumped)}. Check joint travel and re-enable.')
                 else:
                     # Discard travel beyond the follower range so the next inward step counts.
                     self.target = self.clamp(position + delta for position, delta in zip(self.target, motion))

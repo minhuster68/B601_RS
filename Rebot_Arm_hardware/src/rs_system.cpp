@@ -57,11 +57,13 @@ uint8_t id(const Parameters & parameters, const std::string & name)
   return static_cast<uint8_t>(result);
 }
 
-bool has_interfaces(const std::vector<hardware_interface::InterfaceInfo> & interfaces)
+bool has_interfaces(
+  const std::vector<hardware_interface::InterfaceInfo> & interfaces,
+  const std::set<std::string> & expected)
 {
   std::set<std::string> names;
   for (const auto & interface : interfaces) {names.insert(interface.name);}
-  return names == std::set<std::string>{"position", "velocity"} && interfaces.size() == 2;
+  return names == expected && interfaces.size() == expected.size();
 }
 }  // namespace
 
@@ -77,13 +79,14 @@ double RSSystem::Motor::to_motor(double position) const
 
 RSSystem::~RSSystem() {close();}
 RSSystem::Clock::time_point RSSystem::now() const {return Clock::now();}
-std::unique_ptr<CanTransport> RSSystem::make_transport() {return std::make_unique<SocketCan>();}
+std::unique_ptr<CanTransport> RSSystem::make_transport() {return std::make_unique<SocketCan>(!read_only_);}
 
 RSSystem::CallbackReturn RSSystem::on_init(const hardware_interface::HardwareInfo & info)
 {
   if (SystemInterface::on_init(info) != CallbackReturn::SUCCESS) {return CallbackReturn::ERROR;}
   try {
     close();
+    gravity_model_.reset();
     motors_.clear();
     mimics_.clear();
     const auto & parameters = info_.hardware_parameters;
@@ -91,6 +94,28 @@ RSSystem::CallbackReturn RSSystem::on_init(const hardware_interface::HardwareInf
     host_ = id(parameters, "host_id");
     read_only_ = boolean(parameters, "read_only");
     calibrated_ = boolean(parameters, "calibration_confirmed");
+    const auto mode = parameters.count("control_mode") ? required(parameters, "control_mode") : "csp";
+    if (mode != "mit" && mode != "csp") {
+      throw std::invalid_argument("control_mode must be mit or csp");
+    }
+    mit_ = mode == "mit";
+    mit_tuning_ = parameters.count("mit_tuning") && boolean(parameters, "mit_tuning");
+    if (mit_tuning_ && (!mit_ || read_only_)) {
+      throw std::invalid_argument("MIT gain tuning requires MIT motion mode");
+    }
+    const auto gravity_mode = parameters.count("gravity_mode") ?
+      required(parameters, "gravity_mode") : "off";
+    if (gravity_mode != "off" && gravity_mode != "preview" && gravity_mode != "on") {
+      throw std::invalid_argument("gravity_mode must be off, preview or on");
+    }
+    gravity_enabled_ = gravity_mode == "on";
+    if (gravity_enabled_) {
+      gravity_scale_ = number(parameters, "gravity_scale");
+      gravity_ramp_s_ = number(parameters, "gravity_ramp_s");
+      if (!mit_ || read_only_ || gravity_scale_ <= 0 || gravity_scale_ > 1 || gravity_ramp_s_ <= 0) {
+        throw std::invalid_argument("Gravity feedforward requires MIT motion and valid scale/ramp");
+      }
+    }
     feedback_timeout_ = number(parameters, "feedback_timeout_s");
     startup_timeout_ = number(parameters, "startup_timeout_s");
     const double rate = number(parameters, "poll_rate_hz");
@@ -123,12 +148,20 @@ RSSystem::CallbackReturn RSSystem::on_init(const hardware_interface::HardwareInf
       }
     }
     std::set<uint8_t> motor_ids;
+    const std::set<std::string> position_states{"position", "velocity"};
+    const std::set<std::string> motion_commands = mit_tuning_ ?
+      std::set<std::string>{"position", "mit_kp", "mit_kd"} : std::set<std::string>{"position"};
     for (std::size_t i = 0; i < info_.joints.size(); ++i) {
       const auto & joint = info_.joints[i];
-      if (!has_interfaces(joint.state_interfaces)) {
-        throw std::invalid_argument(joint.name + " requires position and velocity state interfaces");
-      }
       const auto & p = joint.parameters;
+      const bool gravity_axis = gravity_mode != "off" && joint.name.size() == 6 &&
+        joint.name.compare(0, 5, "joint") == 0 && joint.name.back() >= '1' && joint.name.back() <= '6';
+      auto expected_states = position_states;
+      if (mit_tuning_ && !p.count("mimic")) {expected_states.insert({"mit_kp", "mit_kd"});}
+      if (gravity_axis) {expected_states.insert({"gravity_torque", "gravity_feedforward"});}
+      if (!has_interfaces(joint.state_interfaces, expected_states)) {
+        throw std::invalid_argument("Unexpected state interfaces for " + joint.name);
+      }
       if (p.count("mimic")) {
         if (!joint.command_interfaces.empty() || !joints.count(p.at("mimic")) ||
           joints.at(p.at("mimic")) == i || p.count("motor_id"))
@@ -138,14 +171,13 @@ RSSystem::CallbackReturn RSSystem::on_init(const hardware_interface::HardwareInf
         mimics_.push_back({i, joints.at(p.at("mimic")), number(p, "multiplier"), number(p, "offset")});
         continue;
       }
-      if ((!read_only_ && (joint.command_interfaces.size() != 1 ||
-        joint.command_interfaces[0].name != "position")) ||
-        (read_only_ && !joint.command_interfaces.empty()))
+      if (!has_interfaces(joint.command_interfaces, read_only_ ? std::set<std::string>{} : motion_commands))
       {
         throw std::invalid_argument("Command interfaces must match read_only mode");
       }
       Motor motor;
       motor.joint = i;
+      motor.gravity_axis = gravity_axis;
       motor.id = id(p, "motor_id");
       if (motor.id == host_ || !motor_ids.insert(motor.id).second) {
         throw std::invalid_argument("Duplicate motor ID or motor ID equals host ID");
@@ -166,6 +198,35 @@ RSSystem::CallbackReturn RSSystem::on_init(const hardware_interface::HardwareInf
       {
         throw std::invalid_argument("Invalid calibration/limits for " + joint.name);
       }
+      if (mit_ && !read_only_) {
+        motor.mit_limits = protocol::mit_limits(required(p, "model"));
+        motor.mit_kp = number(p, "mit_kp");
+        motor.mit_kd = number(p, "mit_kd");
+        motor.requested_kp = motor.mit_kp;
+        motor.requested_kd = motor.mit_kd;
+        motor.mit_torque_limit = number(p, "mit_torque_limit_nm");
+        if (p.count("mit_hold_torque_limit_nm")) {
+          motor.mit_hold_torque_limit = number(p, "mit_hold_torque_limit_nm");
+        }
+        if (p.count("mit_motor_damping")) {
+          motor.mit_motor_damping = number(p, "mit_motor_damping");
+          if (!motor.mit_hold_torque_limit || motor.mit_motor_damping < 0 ||
+            motor.mit_motor_damping > motor.mit_limits.kd)
+          {
+            throw std::invalid_argument("Invalid MIT gripper motor damping for " + joint.name);
+          }
+        }
+        if (motor.mit_kp <= 0 || motor.mit_kp > motor.mit_limits.kp ||
+          motor.mit_kd <= 0 || motor.mit_kd > motor.mit_limits.kd ||
+          motor.mit_torque_limit <= 0 || motor.mit_torque_limit > motor.mit_limits.torque ||
+          (motor.mit_hold_torque_limit &&
+          (*motor.mit_hold_torque_limit <= 0 || *motor.mit_hold_torque_limit > motor.mit_torque_limit)) ||
+          std::abs(motor.to_motor(motor.lower)) > motor.mit_limits.position ||
+          std::abs(motor.to_motor(motor.upper)) > motor.mit_limits.position)
+        {
+          throw std::invalid_argument("Invalid MIT gains, torque or motor angle range for " + joint.name);
+        }
+      }
       motors_.push_back(motor);
     }
     for (const auto & mimic : mimics_) {
@@ -179,6 +240,13 @@ RSSystem::CallbackReturn RSSystem::on_init(const hardware_interface::HardwareInf
     positions_.assign(info_.joints.size(), nan);
     velocities_.assign(info_.joints.size(), nan);
     commands_.assign(info_.joints.size(), nan);
+    if (gravity_mode != "off") {
+      std::vector<std::string> names;
+      for (const auto & joint : info_.joints) {names.push_back(joint.name);}
+      gravity_model_ = std::make_unique<rebot_arm_gravity_compensation::GravityModel>(
+        info_.original_xml, names);
+      RCLCPP_INFO(logger, "URDF gravity mode: %s", gravity_mode.c_str());
+    }
     return CallbackReturn::SUCCESS;
   } catch (const std::exception & error) {
     RCLCPP_ERROR(logger, "Hardware initialization: %s", error.what());
@@ -193,6 +261,20 @@ std::vector<hardware_interface::StateInterface> RSSystem::export_state_interface
     result.emplace_back(info_.joints[i].name, "position", &positions_[i]);
     result.emplace_back(info_.joints[i].name, "velocity", &velocities_[i]);
   }
+  if (mit_tuning_) {
+    for (auto & motor : motors_) {
+      const auto & name = info_.joints[motor.joint].name;
+      result.emplace_back(name, "mit_kp", &motor.mit_kp);
+      result.emplace_back(name, "mit_kd", &motor.mit_kd);
+    }
+  }
+  for (auto & motor : motors_) {
+    if (motor.gravity_axis) {
+      const auto & name = info_.joints[motor.joint].name;
+      result.emplace_back(name, "gravity_torque", &motor.gravity_torque);
+      result.emplace_back(name, "gravity_feedforward", &motor.gravity_feedforward);
+    }
+  }
   return result;
 }
 
@@ -200,8 +282,13 @@ std::vector<hardware_interface::CommandInterface> RSSystem::export_command_inter
 {
   std::vector<hardware_interface::CommandInterface> result;
   if (!read_only_) {
-    for (const auto & motor : motors_) {
-      result.emplace_back(info_.joints[motor.joint].name, "position", &commands_[motor.joint]);
+    for (auto & motor : motors_) {
+      const auto & name = info_.joints[motor.joint].name;
+      result.emplace_back(name, "position", &commands_[motor.joint]);
+      if (mit_tuning_) {
+        result.emplace_back(name, "mit_kp", &motor.requested_kp);
+        result.emplace_back(name, "mit_kd", &motor.requested_kd);
+      }
     }
   }
   return result;
@@ -294,6 +381,15 @@ void RSSystem::update_mimics()
   }
 }
 
+void RSSystem::update_gravity()
+{
+  if (!gravity_model_) {return;}
+  const auto & torque = gravity_model_->compute(positions_);
+  for (auto & motor : motors_) {
+    if (motor.gravity_axis) {motor.gravity_torque = torque[motor.joint];}
+  }
+}
+
 void RSSystem::query_states()
 {
   for (const auto & motor : motors_) {
@@ -315,10 +411,18 @@ bool RSSystem::fresh() const
 void RSSystem::wait_for_states()
 {
   const auto deadline = now() + std::chrono::duration<double>(startup_timeout_);
+  receive();
+  for (auto & motor : motors_) {
+    motor.position_at = {};
+    motor.velocity_at = {};
+  }
   query_states();
   while (now() < deadline) {
     receive();
-    if (fresh()) {return;}
+    if (fresh()) {
+      update_gravity();
+      return;
+    }
     if (std::chrono::duration<double>(now() - last_poll_).count() >= poll_period_) {query_states();}
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
@@ -348,6 +452,45 @@ void RSSystem::verify(
   }
   pending_.reset();
   throw std::runtime_error("Motor parameter readback timed out for index " + std::to_string(index));
+}
+
+void RSSystem::send_target(Motor & motor, double target)
+{
+  const double angle = motor.to_motor(target);
+  if (!mit_) {
+    bus_->send(protocol::write_float(host_, motor.id, protocol::kPositionTarget, float(angle)));
+    return;
+  }
+  const double error = angle - motor.motor_position;
+  if (motor.mit_hold_torque_limit) {
+    // Cap host PD torque before sending it alongside optional local damping.
+    const double speed = velocities_[motor.joint] * motor.direction * motor.scale;
+    const double limit = std::abs(speed) > 0.25 ?
+      motor.mit_torque_limit : *motor.mit_hold_torque_limit;
+    const double torque = std::clamp(motor.mit_kp * error - motor.mit_kd * speed, -limit, limit);
+    bus_->send(protocol::mit_command(
+      motor.id, motor.mit_limits, 0, 0, 0, float(motor.mit_motor_damping), float(torque)));
+    return;
+  }
+  double feedforward = 0.;
+  if (active_ && gravity_enabled_ && motor.gravity_axis) {
+    const double elapsed = std::chrono::duration<double>(now() - activated_at_).count();
+    const double ramp = std::clamp(elapsed / gravity_ramp_s_, 0., 1.);
+    // Convert joint-coordinate torque to motor-coordinate torque using virtual work.
+    const double requested = ramp * gravity_scale_ * motor.gravity_torque * motor.direction / motor.scale;
+    const double gravity_budget = 0.8 * motor.mit_torque_limit;
+    feedforward = std::clamp(requested, -gravity_budget, gravity_budget);
+  }
+  // Budget gravity feedforward and the estimated spring term together in the
+  // direction of the position error. The firmware computes damping separately.
+  const double spring_budget = motor.mit_torque_limit - (error >= 0. ? feedforward : -feedforward);
+  double kp = motor.mit_kp;
+  if (std::abs(error) * kp > spring_budget) {
+    kp = spring_budget / std::abs(error);
+  }
+  bus_->send(protocol::mit_command(
+      motor.id, motor.mit_limits, float(angle), 0, float(kp), float(motor.mit_kd), float(feedforward)));
+  motor.gravity_feedforward = feedforward;
 }
 
 RSSystem::CallbackReturn RSSystem::on_configure(const rclcpp_lifecycle::State &)
@@ -382,14 +525,15 @@ RSSystem::CallbackReturn RSSystem::on_activate(const rclcpp_lifecycle::State &)
     if (!bus_ || faulted_) {throw std::runtime_error("Hardware is not configured");}
     wait_for_states();
     if (!read_only_) {
+      const uint8_t mode = mit_ ? protocol::kMitMode : protocol::kCspMode;
       for (auto & motor : motors_) {
         const double position = positions_[motor.joint];
         if (position < motor.lower || position > motor.upper) {
           throw std::runtime_error("Measured joint position outside configured limits; check zero/direction");
         }
         bus_->send(protocol::stop(host_, motor.id));
-        verify(motor, protocol::write_u8(host_, motor.id, protocol::kRunMode, protocol::kCspMode),
-          protocol::kRunMode, protocol::kCspMode);
+        verify(motor, protocol::write_u8(host_, motor.id, protocol::kRunMode, mode),
+          protocol::kRunMode, mode);
         for (const auto & parameter : std::vector<std::pair<uint16_t, float>>{
           {protocol::kSpeedLimit, float(motor.velocity * motor.scale)},
           {protocol::kCurrentLimit, float(motor.current)}})
@@ -410,32 +554,31 @@ RSSystem::CallbackReturn RSSystem::on_activate(const rclcpp_lifecycle::State &)
         }
         motor.last_sent = positions_[motor.joint];
         commands_[motor.joint] = motor.last_sent;
-        bus_->send(protocol::write_float(host_, motor.id, protocol::kPositionTarget,
-          float(motor.to_motor(motor.last_sent))));
+        if (!mit_) {send_target(motor, motor.last_sent);}
       }
       for (auto & motor : motors_) {
         const auto sent_at = now();
         motor.owned = true;  // Also stop this motor if its enable acknowledgment is lost.
         bus_->send(protocol::enable(host_, motor.id));
-        bus_->send(protocol::write_float(host_, motor.id, protocol::kPositionTarget,
-          float(motor.to_motor(motor.last_sent))));
+        send_target(motor, motor.last_sent);
         while (motor.status_at < sent_at || motor.mode != 2) {
           receive();
           if (std::chrono::duration<double>(now() - sent_at).count() >= startup_timeout_) {
             throw std::runtime_error("Motor enable did not acknowledge Run mode");
           }
           if (std::chrono::duration<double>(now() - last_poll_).count() >= poll_period_) {
+            if (!fresh()) {throw std::runtime_error("Motor feedback became stale during activation");}
             query_states();
-            for (const auto & held : motors_) {
+            for (auto & held : motors_) {
               if (held.owned) {
-                bus_->send(protocol::write_float(host_, held.id, protocol::kPositionTarget,
-                  float(held.to_motor(held.last_sent))));
+                send_target(held, held.last_sent);
               }
             }
           }
           std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
       }
+      RCLCPP_INFO(logger, "Activated %zu RobStride motors in %s mode", motors_.size(), mit_ ? "MIT" : "CSP");
     }
     activated_at_ = now();
     first_write_ = true;
@@ -457,6 +600,7 @@ hardware_interface::return_type RSSystem::read(const rclcpp::Time &, const rclcp
       receive();
     }
     if (!fresh()) {throw std::runtime_error("Motor position/velocity feedback is stale");}
+    update_gravity();
     if (active_ && !read_only_) {
       for (const auto & motor : motors_) {
         const double raw = motor.to_joint(motor.motor_position);
@@ -521,9 +665,29 @@ hardware_interface::return_type RSSystem::write(
       }
     }
     for (auto & motor : motors_) {
+      if (mit_tuning_) {
+        // An invalid tuning request leaves the current gains in place. In
+        // particular it must not drop torque on the other joints.
+        const auto ramp_gain = [dt](double current, double requested, double max, double rate) {
+            if (!std::isfinite(requested) || requested <= 0 || requested > max) {return current;}
+            const double step = rate * dt;
+            return std::clamp(requested, current - step, current + step);
+          };
+        motor.mit_kp = ramp_gain(motor.mit_kp, motor.requested_kp, motor.mit_limits.kp, 10.0);
+        motor.mit_kd = ramp_gain(motor.mit_kd, motor.requested_kd, motor.mit_limits.kd, 2.0);
+      }
       const double step = motor.velocity * dt;
-      const double target = std::clamp(commands_[motor.joint], motor.last_sent - step, motor.last_sent + step);
-      bus_->send(protocol::write_float(host_, motor.id, protocol::kPositionTarget, float(motor.to_motor(target))));
+      double requested = commands_[motor.joint];
+      if (motor.mit_hold_torque_limit) {
+        // A held object can block closure indefinitely. Keep the reference
+        // near the encoder while the full requested position remains pending.
+        const double measured = motor.to_joint(motor.motor_position);
+        const double window = 0.75 * motor.tracking_error;
+        requested = std::clamp(requested, measured - window, measured + window);
+        requested = std::clamp(requested, motor.lower, motor.upper);
+      }
+      const double target = std::clamp(requested, motor.last_sent - step, motor.last_sent + step);
+      send_target(motor, target);
       motor.last_sent = target;
     }
     return hardware_interface::return_type::OK;
@@ -543,6 +707,7 @@ void RSSystem::stop_owned() noexcept
       RCLCPP_ERROR(logger, "Could not send stop to motor %u; firmware watchdog remains configured", motor.id);
     }
     motor.owned = false;
+    motor.gravity_feedforward = 0.;
   }
 }
 

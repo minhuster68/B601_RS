@@ -18,7 +18,8 @@ target_compile_options(quest_position_controller PRIVATE -Wall -Wextra -Wpedanti
 pluginlib_export_plugin_description_file(controller_interface controller_plugins.xml)
 install(TARGETS quest_position_controller LIBRARY DESTINATION lib)
 install(PROGRAMS scripts/quest_hardware.py scripts/quest_target.py DESTINATION lib/${PROJECT_NAME})
-install(FILES scripts/teleop_core.py scripts/quest_sim_control.py DESTINATION lib/${PROJECT_NAME})
+install(FILES scripts/teleop_core.py scripts/quest_sim_control.py scripts/frax_kinematics.py
+              scripts/frax_ik_worker.py DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY launch config quest_unity docs DESTINATION share/${PROJECT_NAME} PATTERN "__pycache__" EXCLUDE)
 install(FILES README.md "teleop meta quest turtorial.md" DESTINATION share/${PROJECT_NAME})
 if(BUILD_TESTING)

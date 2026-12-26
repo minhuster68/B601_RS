@@ -85,10 +85,24 @@ def test_disconnect_freezes_gripper_and_requires_release(kin):
     assert t.active
 
 
+def test_mit_gripper_contact_keeps_position_lead_below_tracking_guard(kin):
+    policy = TeleopPolicy(kin, live=True, compliant_gripper=True)
+    q = measured()
+    q[6] = .02
+    feed(policy, q, 0.)
+    for cycle in range(1, 101):
+        now = cycle * .02
+        feed(policy, q, now, grip=True, trigger=False)
+        command = policy.tick(now, .02)
+    assert policy.active
+    assert not policy.need_release
+    assert command[6] == pytest.approx(q[6] - .25 * kin.tracking[6])
+
+
 def test_invalid_data_and_live_tracking_guard(kin):
     t=TeleopPolicy(kin,live=True);q=measured()
     feed(t,q,0);feed(t,q,.02,grip=True)
-    t.command[0] += .1
+    t.command[0] += .6 * kin.tracking[0]
     t.tick(.02,.02)
     assert t.status=='TRACKING_GUARD' and t.need_release
     assert not t.feedback([np.nan]*7,.04)
@@ -311,7 +325,7 @@ def test_home_rejects_zero_excluded_by_configuration_and_latches_tracking_guard(
     kin.lower[1]=0.
     t.home_button_state(False,.02)
     assert t.home_button_state(True,.03)=='HOME_STARTED'
-    t.command[0]+=.1
+    t.command[0] += .6 * kin.tracking[0]
     t.tick(.03,.02)
     assert t.status=='TRACKING_GUARD'
     assert not t.home_active and not t.home_holding
@@ -385,8 +399,10 @@ def test_ik_diagnostic_separates_bound_clipping_from_iteration_exhaustion(kin, m
 
 def test_tracking_diagnostic_records_joint_and_pre_hold_values(kin):
     t=TeleopPolicy(kin, live=True); q=measured();feed(t,q,0.)
-    t.command[3] += .08
-    t.command[6] += .003
+    arm_error = .6 * kin.tracking[3]
+    gripper_error = .6 * kin.tracking[6]
+    t.command[3] += arm_error
+    t.command[6] += gripper_error
     result=t.tick(.02,.02)
     assert t.status == 'TRACKING_GUARD'
     np.testing.assert_allclose(result,q)
@@ -395,11 +411,11 @@ def test_tracking_diagnostic_records_joint_and_pre_hold_values(kin):
     assert 'before_controller_limiter' in detail['comparison']
     arm, finger = detail['joints']
     assert arm['joint']=='joint4' and arm['unit']=='rad'
-    np.testing.assert_allclose(arm['signed_error'], .08)
-    np.testing.assert_allclose(arm['guard_threshold'], .075)
+    np.testing.assert_allclose(arm['signed_error'], arm_error)
+    np.testing.assert_allclose(arm['guard_threshold'], .5 * kin.tracking[3])
     assert arm['node_command'] != result[3]
     assert finger['joint']=='gripper_joint1' and finger['unit']=='m_per_finger'
-    np.testing.assert_allclose(finger['signed_error'], .003)
+    np.testing.assert_allclose(finger['signed_error'], gripper_error)
     assert not t.active and t.need_release
     t.tick(.04,.02)
     assert t.diagnostic is None
