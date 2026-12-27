@@ -10,10 +10,6 @@ can_interface: can0
 host_id: 253
 # Motor command mode on RobStride private CAN. Set csp to use the position register again.
 control_mode: mit
-# off: disabled; preview: publish an estimate; on: add feedforward in MIT control.
-gravity_mode: "off"
-gravity_scale: 0.25
-gravity_ramp_s: 2.0
 calibration_confirmed: true
 feedback_timeout_s: 0.15
 startup_timeout_s: 2.0
@@ -42,7 +38,7 @@ joints:
     current_limit_a: 14.3
     mit_kp: 50.0
     mit_kd: 3.0
-    mit_torque_limit_nm: 11.0
+    mit_torque_limit_nm: 30.0
   joint2:
     model: RS06
     motor_id: 2
@@ -55,7 +51,7 @@ joints:
     current_limit_a: 14.3
     mit_kp: 150.0
     mit_kd: 10.0
-    mit_torque_limit_nm: 11.0
+    mit_torque_limit_nm: 30.0
   joint3:
     model: RS06
     motor_id: 3
@@ -68,7 +64,7 @@ joints:
     current_limit_a: 14.3
     mit_kp: 150.0
     mit_kd: 10.0
-    mit_torque_limit_nm: 11.0
+    mit_torque_limit_nm: 30.0
   joint4:
     model: RS00
     motor_id: 4
@@ -81,7 +77,7 @@ joints:
     current_limit_a: 4.7
     mit_kp: 50.0
     mit_kd: 5.0
-    mit_torque_limit_nm: 5.0
+    mit_torque_limit_nm: 10.0
   joint5:
     model: RS00
     motor_id: 5
@@ -94,7 +90,7 @@ joints:
     current_limit_a: 4.7
     mit_kp: 50.0
     mit_kd: 4.0
-    mit_torque_limit_nm: 5.0
+    mit_torque_limit_nm: 10.0
   joint6:
     model: RS00
     motor_id: 6
@@ -107,7 +103,7 @@ joints:
     current_limit_a: 4.7
     mit_kp: 50.0
     mit_kd: 4.0
-    mit_torque_limit_nm: 5.0
+    mit_torque_limit_nm: 10.0
   gripper_joint1:
     model: RS00
     motor_id: 7

@@ -111,7 +111,7 @@ def generate_launch_description():
         DeclareLaunchArgument('mode', default_value='preview', choices=['preview', 'control']),
         DeclareLaunchArgument('rotation', default_value='fixed', choices=['fixed', 'rpy'],
                               description='fixed: XYZ; rpy: XYZ + relative orientation'),
-        DeclareLaunchArgument('ik_backend', default_value='pinocchio', choices=['pinocchio', 'frax']),
+        DeclareLaunchArgument('ik_backend', default_value='frax', choices=['pinocchio', 'frax']),
         DeclareLaunchArgument('frax_python', default_value=str(Path.home() / '.local/share/b601_rs/frax-ik/bin/python'),
                               description='Python executable in the FRAX environment.'),
         DeclareLaunchArgument('motors_file', default_value=str(hardware / 'config/motors.yaml')),

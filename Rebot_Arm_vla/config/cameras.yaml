@@ -1,0 +1,28 @@
+# Cấu hình RGB-only cho camera RealSense của B601-RS (VLA / ACT).
+# Tắt depth/IR/IMU/pointcloud để giảm băng thông USB và tải CPU.
+# Tìm serial number bằng lệnh: rs-enumerate-devices -s
+
+cameras:
+  wrist:
+    # Intel RealSense D405 (eye-in-hand) — serial đã xác nhận từ rs-enumerate-devices.
+    enabled: true
+    serial_no: "260422271173"
+    module: depth_module
+    profile: "640x480x30"
+    color_format: "RGB8"
+    auto_exposure: true
+    # Chỉ áp dụng khi auto_exposure: false
+    exposure: 8500
+    gain: 16
+
+  ext:
+    # Intel RealSense D435 (eye-to-hand) — serial đã xác nhận từ rs-enumerate-devices.
+    enabled: true
+    serial_no: "048622071151"
+    module: rgb_camera
+    profile: "640x480x30"
+    color_format: "RGB8"
+    auto_exposure: true
+    # Chỉ áp dụng khi auto_exposure: false
+    exposure: 150
+    gain: 64

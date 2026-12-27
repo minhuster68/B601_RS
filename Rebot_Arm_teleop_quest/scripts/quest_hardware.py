@@ -39,7 +39,7 @@ class QuestHardware(Node):
         if not 10 <= self.rate <= 100:
             raise ValueError('rate_hz must be in [10,100]')
         rotation_mode = param('rotation_mode', 'fixed')
-        ik_backend = param('ik_backend', 'pinocchio')
+        ik_backend = param('ik_backend', 'frax')
         frax_python = param('frax_python', str(Path.home() / '.local/share/b601_rs/frax-ik/bin/python'))
         if ik_backend == 'frax':
             self.get_logger().info('Compiling the FRAX IK solver in its Python environment.')
