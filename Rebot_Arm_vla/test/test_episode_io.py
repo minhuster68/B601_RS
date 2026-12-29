@@ -9,7 +9,8 @@ import numpy as np
 import pytest
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
-sys.path.insert(0, str(SCRIPTS))
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
 
 from episode_io import (
     JOINT_NAMES,
@@ -125,3 +126,111 @@ def test_inspect_flags_frozen_frames_and_nans(tmp_path):
     assert report['has_non_finite'] is True
     assert any('NaN/Inf' in issue for issue in report['issues'])
     assert any('đơ hình' in issue for issue in report['issues'])
+
+
+def test_inspect_flags_dropped_ticks_and_high_sync_skew(tmp_path):
+    def _write_case(name: str, dropped_ticks: int, max_skew_ms: float) -> dict:
+        out = tmp_path / name
+        samples = [_sample(1.0 + i * 0.05, 50 + i * 10, i * 0.02) for i in range(4)]
+        for s in samples:
+            s['sync_skew_ms'] = max_skew_ms
+        meta = {
+            'task': 'test',
+            'fps': 20.0,
+            'camera_names': ['cam_ext', 'cam_wrist'],
+            'tactile_names': [],
+            'dropped_ticks': dropped_ticks,
+        }
+        save_episode_hdf5(out, samples, meta, compression='none')
+        return inspect_hdf5(out)
+
+    # dropped_ticks > 0 only
+    rep_drop = _write_case('drop_only.hdf5', dropped_ticks=5, max_skew_ms=25.0)
+    assert any('5 tick bị drop' in issue for issue in rep_drop['issues'])
+    assert not any('lệch đồng bộ' in issue for issue in rep_drop['issues'])
+
+    # max_sync_skew_ms > 100.0 only
+    rep_skew = _write_case('skew_only.hdf5', dropped_ticks=0, max_skew_ms=150.5)
+    assert not any('tick bị drop' in issue for issue in rep_skew['issues'])
+    assert any('150.5 ms > 100.0 ms' in issue for issue in rep_skew['issues'])
+
+    # boundary (0, 100.0) passes cleanly
+    rep_ok = _write_case('boundary_ok.hdf5', dropped_ticks=0, max_skew_ms=100.0)
+    assert rep_ok['issues'] == []
+
+    # (327, 312.3) flags both issues
+    rep_both = _write_case('both_bad.hdf5', dropped_ticks=327, max_skew_ms=312.3)
+    assert any('327 tick bị drop' in issue for issue in rep_both['issues'])
+    assert any('312.3 ms > 100.0 ms' in issue for issue in rep_both['issues'])
+
+    # custom max_sync_skew_ms threshold
+    custom_path = tmp_path / 'custom_thresh.hdf5'
+    samples = [_sample(1.0 + i * 0.05, 50 + i * 10, i * 0.02) for i in range(4)]
+    for s in samples:
+        s['sync_skew_ms'] = 45.0
+    save_episode_hdf5(
+        custom_path,
+        samples,
+        {'task': 'test', 'fps': 20.0, 'camera_names': ['cam_ext', 'cam_wrist'], 'tactile_names': []},
+        compression='none',
+    )
+    assert inspect_hdf5(custom_path, max_sync_skew_ms=50.0)['issues'] == []
+    assert any('45.0 ms > 30.0 ms' in i for i in inspect_hdf5(custom_path, max_sync_skew_ms=30.0)['issues'])
+
+
+def test_inspect_handles_invalid_and_missing_attrs(tmp_path):
+    base = tmp_path / 'base.hdf5'
+    samples = [_sample(1.0 + i * 0.05, 50 + i * 10, i * 0.02) for i in range(4)]
+    meta = {'task': 'test', 'fps': 20.0, 'camera_names': ['cam_ext', 'cam_wrist'], 'tactile_names': []}
+    save_episode_hdf5(base, samples, meta, compression='none')
+
+    # Legacy HDF5 without dropped_ticks / max_sync_skew_ms attrs passes cleanly
+    with h5py.File(base, 'r+') as root:
+        del root.attrs['dropped_ticks']
+        del root.attrs['max_sync_skew_ms']
+    assert inspect_hdf5(base)['issues'] == []
+
+    # Invalid max_sync_skew_ms values
+    for bad_skew, expected_substr in [
+        (float('nan'), 'không hữu hạn'),
+        (float('inf'), 'không hữu hạn'),
+        (float('-inf'), 'không hữu hạn'),
+        (-1.5, 'âm không hợp lệ'),
+        ('oops', 'không hợp lệ'),
+        (True, 'không hợp lệ'),
+    ]:
+        with h5py.File(base, 'r+') as root:
+            root.attrs['max_sync_skew_ms'] = bad_skew
+            if 'dropped_ticks' in root.attrs:
+                del root.attrs['dropped_ticks']
+        issues = inspect_hdf5(base)['issues']
+        assert any('max_sync_skew_ms' in i or 'đồng bộ' in i for i in issues), (bad_skew, issues)
+        assert any(expected_substr in i for i in issues), (bad_skew, issues)
+
+    # Invalid dropped_ticks values
+    for bad_drop, expected_substr in [
+        (-2, 'âm không hợp lệ'),
+        (float('nan'), 'không hữu hạn'),
+        (1.5, 'không phải số nguyên'),
+        ('oops', 'không hợp lệ'),
+        (True, 'không hợp lệ'),
+    ]:
+        with h5py.File(base, 'r+') as root:
+            root.attrs['dropped_ticks'] = bad_drop
+            root.attrs['max_sync_skew_ms'] = 10.0
+        issues = inspect_hdf5(base)['issues']
+        assert any('dropped_ticks' in i for i in issues), (bad_drop, issues)
+        assert any(expected_substr in i for i in issues), (bad_drop, issues)
+
+
+def test_save_episode_preserves_nan_max_sync_skew(tmp_path):
+    out = tmp_path / 'nan_skew.hdf5'
+    samples = [_sample(1.0 + i * 0.05, 50 + i * 10, i * 0.02) for i in range(4)]
+    samples[0]['sync_skew_ms'] = 5.0
+    samples[1]['sync_skew_ms'] = float('nan')
+    meta = {'task': 'test', 'fps': 20.0, 'camera_names': ['cam_ext', 'cam_wrist'], 'tactile_names': []}
+    save_episode_hdf5(out, samples, meta, compression='none')
+    with h5py.File(out, 'r') as root:
+        assert np.isnan(root.attrs['max_sync_skew_ms'])
+    issues = inspect_hdf5(out)['issues']
+    assert any('không hữu hạn' in i for i in issues)

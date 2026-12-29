@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
+from collections.abc import Sequence
 from datetime import datetime, timezone
+import math
 from pathlib import Path
 import threading
 import time
@@ -39,6 +42,12 @@ TELEOP_PRESETS = {
         '/quest_joint_controller/commands',
     ),
 }
+
+FPS_WINDOW_SEC = 2.0
+HEALTH_CHECK_PERIOD_SEC = 0.5
+HEALTH_WARMUP_SEC = 0.5
+DROP_ALERT_THROTTLE_SEC = 1.0
+MAX_STAMP_HISTORY = 256
 
 HELP_TEXT = (
     'Phím điều khiển:\n'
@@ -102,6 +111,99 @@ def parse_follow_command(line: str) -> tuple[bool, bool | None]:
     return (False, None)
 
 
+def compute_rolling_fps(
+    timestamps: Sequence[float],
+    now: float,
+    window_sec: float = FPS_WINDOW_SEC,
+) -> float:
+    if window_sec <= 0.0:
+        return 0.0
+    cutoff = now - window_sec
+    recent = sorted(t for t in timestamps if cutoff <= t <= now)
+    if len(recent) < 2:
+        return 0.0
+    span = max(recent[-1] - recent[0], now - recent[0])
+    if span <= 0.0:
+        return 0.0
+    return (len(recent) - 1) / span
+
+
+def classify_stream_health(
+    last_ts: float | None,
+    now: float,
+    fps: float,
+    stale_timeout: float,
+    min_fps: float,
+) -> str:
+    if last_ts is None:
+        return 'MISSING'
+    if now - last_ts > stale_timeout:
+        return 'STALE'
+    if min_fps > 0.0 and fps < min_fps:
+        return 'LOW_FPS'
+    return 'OK'
+
+
+def evaluate_health_transition(
+    prev_state: str | None,
+    new_state: str,
+    *,
+    sample_count: int = 2,
+    span_sec: float = 1.0,
+) -> tuple[str | None, str | None]:
+    if (
+        prev_state in (None, 'MISSING')
+        and new_state == 'LOW_FPS'
+        and (sample_count < 3 or span_sec < HEALTH_WARMUP_SEC)
+    ):
+        return (prev_state, None)
+    if new_state == prev_state:
+        return (new_state, None)
+    if new_state == 'MISSING':
+        return ('MISSING', None)
+    if new_state in ('STALE', 'LOW_FPS'):
+        return (new_state, 'WARN')
+    if new_state == 'OK':
+        return ('OK', 'RECOVER') if prev_state in ('STALE', 'LOW_FPS') else ('OK', None)
+    return (new_state, None)
+
+
+def _format_low_fps(fps: float, min_fps: float) -> str:
+    return f'{fps:.2f}' if round(fps, 1) >= round(min_fps, 1) else f'{fps:.1f}'
+
+
+def format_stream_alert(
+    name: str,
+    alert_kind: str,
+    new_state: str,
+    *,
+    fps: float,
+    age_ms: float | None,
+    min_fps: float,
+) -> str:
+    if alert_kind == 'RECOVER':
+        return f'[OK CAM] {name} đã hồi phục ({fps:.1f} Hz)'
+    if alert_kind == 'WARN' and new_state == 'STALE':
+        return (
+            f'[CẢNH BÁO CAM] {name}: mất khung hình / STALE '
+            f'(trễ {0.0 if age_ms is None else age_ms:.0f} ms, {fps:.1f} Hz)'
+        )
+    if alert_kind == 'WARN' and new_state == 'LOW_FPS':
+        fps_str = _format_low_fps(fps, min_fps)
+        return f'[CẢNH BÁO CAM] {name}: FPS thấp / LOW_FPS ({fps_str} Hz < {min_fps:.1f} Hz)'
+    raise ValueError(f'Unexpected alert_kind={alert_kind!r}, new_state={new_state!r}')
+
+
+def format_stream_fps_summary(stream_fps: Sequence[tuple[str, float]], min_fps: float) -> str:
+    parts = [
+        f'{name}={_format_low_fps(fps, min_fps)}Hz(!)'
+        if (min_fps > 0.0 and fps < min_fps)
+        else f'{name}={fps:.1f}Hz'
+        for name, fps in stream_fps
+    ]
+    return ' '.join(parts)
+
+
 class EpisodeRecorder(Node):
     def __init__(self, args: argparse.Namespace):
         super().__init__('b601_episode_recorder')
@@ -111,15 +213,36 @@ class EpisodeRecorder(Node):
         self.resize = parse_resize(args.resize)
         if not self.cameras:
             raise ValueError('Cần ít nhất 1 camera trong --cameras.')
-        if args.rate <= 0 or args.rate > 60:
+        if not math.isfinite(args.rate) or args.rate <= 0 or args.rate > 60:
             raise ValueError('--rate phải nằm trong (0, 60] Hz.')
+        if not math.isfinite(args.min_cam_fps) or args.min_cam_fps < 0:
+            raise ValueError('--min-cam-fps phải là số hữu hạn >= 0.')
+        if not math.isfinite(args.stale_timeout) or args.stale_timeout <= 0:
+            raise ValueError('--stale-timeout phải là số hữu hạn > 0.')
 
         preset_js, preset_cmd = TELEOP_PRESETS[args.teleop]
         self.joint_topic = args.joint_states or preset_js
         self.command_topic = args.command_topic or preset_cmd
         self.output_dir = Path(args.output_dir).expanduser()
 
-        qos = QoSProfile(
+        def _reliability(mode: str):
+            return (
+                ReliabilityPolicy.RELIABLE
+                if mode == 'reliable'
+                else ReliabilityPolicy.BEST_EFFORT
+            )
+
+        image_qos = QoSProfile(
+            depth=2,
+            reliability=_reliability(args.image_qos),
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        tactile_qos = QoSProfile(
+            depth=2,
+            reliability=_reliability(args.tactile_qos),
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        state_qos = QoSProfile(
             depth=2,
             reliability=ReliabilityPolicy.BEST_EFFORT,
             durability=DurabilityPolicy.VOLATILE,
@@ -127,6 +250,13 @@ class EpisodeRecorder(Node):
         self.lock = threading.Lock()
         self.latest_images: dict[str, tuple[np.ndarray, float]] = {}
         self.latest_tactile: dict[str, tuple[np.ndarray, float]] = {}
+        self.image_stamps: dict[str, deque[float]] = {
+            name: deque(maxlen=MAX_STAMP_HISTORY) for name, _ in self.cameras
+        }
+        self.tactile_stamps: dict[str, deque[float]] = {
+            name: deque(maxlen=MAX_STAMP_HISTORY) for name, _ in self.tactile
+        }
+        self._stream_health: dict[tuple[str, str], str | None] = {}
         self.latest_joints: tuple[np.ndarray, np.ndarray, float] | None = None
         self.latest_cmd: tuple[np.ndarray, bool, bool, float] | None = None
         self.backgrounds: dict[str, np.ndarray] = {}
@@ -135,22 +265,33 @@ class EpisodeRecorder(Node):
         self.samples: list[dict] = []
         self.dropped_ticks = 0
         self.last_progress_at = 0.0
+        self.last_drop_alert_at = -float('inf')
         self.record_error: str | None = None
 
         for name, topic in self.cameras:
-            self.create_subscription(Image, topic, self._make_image_cb(self.latest_images, name), qos)
+            self.create_subscription(
+                Image, topic, self._make_image_cb(self.latest_images, self.image_stamps, name), image_qos
+            )
         for name, topic in self.tactile:
-            self.create_subscription(Image, topic, self._make_image_cb(self.latest_tactile, name), qos)
-        self.create_subscription(JointState, self.joint_topic, self._on_joints, qos)
-        self.create_subscription(TeleopCommand, self.command_topic, self._on_command, qos)
+            self.create_subscription(
+                Image, topic, self._make_image_cb(self.latest_tactile, self.tactile_stamps, name), tactile_qos
+            )
+        self.create_subscription(JointState, self.joint_topic, self._on_joints, state_qos)
+        self.create_subscription(TeleopCommand, self.command_topic, self._on_command, state_qos)
         self.create_timer(1.0 / args.rate, self._on_tick)
+        self.create_timer(HEALTH_CHECK_PERIOD_SEC, self._on_health_check)
         self.follow_client = (
             self.create_client(SetBool, '/leader_follower/enable_following')
             if args.teleop == 'leader'
             else None
         )
 
-    def _make_image_cb(self, store: dict[str, tuple[np.ndarray, float]], name: str):
+    def _make_image_cb(
+        self,
+        store: dict[str, tuple[np.ndarray, float]],
+        stamps: dict[str, deque[float]],
+        name: str,
+    ):
         def _cb(msg: Image):
             try:
                 frame = image_msg_to_rgb(msg, self.resize)
@@ -158,8 +299,60 @@ class EpisodeRecorder(Node):
                 self.get_logger().warning(f'Bỏ qua frame lỗi từ {name}: {error}', throttle_duration_sec=2.0)
                 return
             with self.lock:
-                store[name] = (frame, time.monotonic())
+                now = time.monotonic()
+                cutoff = now - FPS_WINDOW_SEC
+                store[name] = (frame, now)
+                dq = stamps[name]
+                dq.append(now)
+                while dq and dq[0] < cutoff:
+                    dq.popleft()
         return _cb
+
+    def _on_health_check(self):
+        alerts: list[str] = []
+        with self.lock:
+            if self.recording:
+                return
+            now = time.monotonic()
+            cutoff = now - FPS_WINDOW_SEC
+            streams = [
+                (('camera', name), name, self.latest_images.get(name), self.image_stamps[name])
+                for name, _ in self.cameras
+            ]
+            streams.extend(
+                (('tactile', name), name, self.latest_tactile.get(name), self.tactile_stamps[name])
+                for name, _ in self.tactile
+            )
+            for key, name, entry, dq in streams:
+                last_ts = entry[1] if entry is not None else None
+                recent = sorted(t for t in dq if cutoff <= t <= now)
+                sample_count = len(recent)
+                span_sec = (now - recent[0]) if recent else 0.0
+                fps = compute_rolling_fps(recent, now)
+                new_state = classify_stream_health(
+                    last_ts, now, fps, self.args.stale_timeout, self.args.min_cam_fps
+                )
+                next_state, alert_kind = evaluate_health_transition(
+                    self._stream_health.get(key),
+                    new_state,
+                    sample_count=sample_count,
+                    span_sec=span_sec,
+                )
+                self._stream_health[key] = next_state
+                if alert_kind is not None:
+                    age_ms = None if last_ts is None else (now - last_ts) * 1000.0
+                    alerts.append(
+                        format_stream_alert(
+                            name,
+                            alert_kind,
+                            new_state,
+                            fps=fps,
+                            age_ms=age_ms,
+                            min_fps=self.args.min_cam_fps,
+                        )
+                    )
+        for msg in alerts:
+            print(msg, flush=True)
 
     def _on_joints(self, msg: JointState):
         if len(msg.name) != len(msg.position) or len(set(msg.name)) != len(msg.name):
@@ -216,55 +409,84 @@ class EpisodeRecorder(Node):
         return issues
 
     def _on_tick(self):
-        now = time.monotonic()
+        drop_alert_msg: str | None = None
+        progress_data: tuple[float, int, float, float, int, str, list[tuple[str, tuple[float, ...]]]] | None = None
         with self.lock:
             if not self.recording:
                 return
+            now = time.monotonic()
             issues = self._missing_or_stale(now)
             if issues:
                 self.dropped_ticks += 1
                 self.record_error = ', '.join(issues)
-                return
-            qpos, qvel, j_time = self.latest_joints
-            images = {name: self.latest_images[name][0] for name, _ in self.cameras}
-            tactile = {name: self.latest_tactile[name][0] for name, _ in self.tactile}
-            stamp_list = [j_time]
-            stamp_list.extend(self.latest_images[name][1] for name, _ in self.cameras)
-            stamp_list.extend(self.latest_tactile[name][1] for name, _ in self.tactile)
-            skew_ms = (max(stamp_list) - min(stamp_list)) * 1000.0
-
-            if self.latest_cmd is not None and now - self.latest_cmd[3] <= self.args.stale_timeout:
-                cmd_pos, hold_arm, hold_gripper, _ = self.latest_cmd
-                action = cmd_pos.copy()
-                if hold_arm:
-                    action[:6] = qpos[:6]
-                if hold_gripper:
-                    action[6] = qpos[6]
-                cmd_label = 'HOLD' if (hold_arm and hold_gripper) else 'LIVE'
+                if now - self.last_drop_alert_at >= DROP_ALERT_THROTTLE_SEC:
+                    self.last_drop_alert_at = now
+                    drop_alert_msg = (
+                        f'  [CẢNH BÁO LÚC GHI] drop={self.dropped_ticks} ({self.record_error})'
+                    )
             else:
-                action = qpos.copy()
-                hold_arm = True
-                hold_gripper = True
-                cmd_label = 'FALLBACK_QPOS'
+                qpos, qvel, j_time = self.latest_joints
+                images = {name: self.latest_images[name][0] for name, _ in self.cameras}
+                tactile = {name: self.latest_tactile[name][0] for name, _ in self.tactile}
+                stamp_list = [j_time]
+                stamp_list.extend(self.latest_images[name][1] for name, _ in self.cameras)
+                stamp_list.extend(self.latest_tactile[name][1] for name, _ in self.tactile)
+                skew_ms = (max(stamp_list) - min(stamp_list)) * 1000.0
 
-            self.samples.append({
-                'time': now,
-                'qpos': qpos.copy(),
-                'qvel': qvel.copy(),
-                'action': action,
-                'action_is_hold': [hold_arm, hold_gripper],
-                'images': images,
-                'tactile': tactile,
-                'sync_skew_ms': skew_ms,
-            })
-            if now - self.last_progress_at >= 1.0:
-                elapsed = now - self.samples[0]['time']
-                print(
-                    f'  [ĐANG GHI] {len(self.samples)} frames | {elapsed:.1f}s | '
-                    f'lệch={skew_ms:.1f} ms | drop={self.dropped_ticks} | cmd={cmd_label}',
-                    flush=True,
-                )
-                self.last_progress_at = now
+                if self.latest_cmd is not None and now - self.latest_cmd[3] <= self.args.stale_timeout:
+                    cmd_pos, hold_arm, hold_gripper, _ = self.latest_cmd
+                    action = cmd_pos.copy()
+                    if hold_arm:
+                        action[:6] = qpos[:6]
+                    if hold_gripper:
+                        action[6] = qpos[6]
+                    cmd_label = 'HOLD' if (hold_arm and hold_gripper) else 'LIVE'
+                else:
+                    action = qpos.copy()
+                    hold_arm = True
+                    hold_gripper = True
+                    cmd_label = 'FALLBACK_QPOS'
+
+                self.samples.append({
+                    'time': now,
+                    'qpos': qpos.copy(),
+                    'qvel': qvel.copy(),
+                    'action': action,
+                    'action_is_hold': [hold_arm, hold_gripper],
+                    'images': images,
+                    'tactile': tactile,
+                    'sync_skew_ms': skew_ms,
+                })
+                if now - self.last_progress_at >= 1.0:
+                    elapsed = now - self.samples[0]['time']
+                    stamp_snapshots = [
+                        (name, tuple(self.image_stamps[name])) for name, _ in self.cameras
+                    ]
+                    stamp_snapshots.extend(
+                        (name, tuple(self.tactile_stamps[name])) for name, _ in self.tactile
+                    )
+                    progress_data = (
+                        now,
+                        len(self.samples),
+                        elapsed,
+                        skew_ms,
+                        self.dropped_ticks,
+                        cmd_label,
+                        stamp_snapshots,
+                    )
+                    self.last_progress_at = now
+
+        if drop_alert_msg is not None:
+            print(drop_alert_msg, flush=True)
+        elif progress_data is not None:
+            tick_now, n_frames, elapsed, skew_ms, dropped, cmd_label, stamp_snapshots = progress_data
+            stream_fps = [(name, compute_rolling_fps(ts_hist, tick_now)) for name, ts_hist in stamp_snapshots]
+            stream_summary = format_stream_fps_summary(stream_fps, self.args.min_cam_fps)
+            print(
+                f'  [ĐANG GHI] {n_frames} frames | {elapsed:.1f}s | '
+                f'lệch={skew_ms:.1f} ms | drop={dropped} | cmd={cmd_label} | {stream_summary}',
+                flush=True,
+            )
 
     def toggle_following(self, enable: bool | None = None):
         if self.follow_client is None:
@@ -298,13 +520,21 @@ class EpisodeRecorder(Node):
             print(f'[Leader-Follower] Chưa đổi được trạng thái bám: {response.message}')
 
     def print_status(self):
-        now = time.monotonic()
         with self.lock:
+            now = time.monotonic()
             images = dict(self.latest_images)
             tactile = dict(self.latest_tactile)
+            image_stamps = {k: tuple(v) for k, v in self.image_stamps.items()}
+            tactile_stamps = {k: tuple(v) for k, v in self.tactile_stamps.items()}
             bg_names = set(self.backgrounds.keys())
             latest_joints = self.latest_joints
             latest_cmd = self.latest_cmd
+        tag_map = {
+            'OK': '[OK]     ',
+            'LOW_FPS': '[LOW_FPS]',
+            'STALE': '[STALE]  ',
+            'MISSING': '[THIẾU]  ',
+        }
         print(f'Teleop mode: {self.args.teleop} | Output: {self.output_dir}')
         print(f'  Joint topic  : {self.joint_topic}')
         print(f'  Command topic: {self.command_topic}')
@@ -313,40 +543,49 @@ class EpisodeRecorder(Node):
         for name, topic in self.cameras:
             entry = images.get(name)
             if entry is None:
-                print(f'  [THIẾU] {name:<14} ({topic})')
+                print(f'  {tag_map["MISSING"]} {name:<14} ({topic})')
             else:
                 frame, ts = entry
-                print(f'  [OK]    {name:<14} {frame.shape[1]}x{frame.shape[0]} | tuổi={(now - ts) * 1000:.0f} ms')
+                fps = compute_rolling_fps(image_stamps[name], now)
+                health = classify_stream_health(ts, now, fps, self.args.stale_timeout, self.args.min_cam_fps)
+                print(
+                    f'  {tag_map[health]} {name:<14} {frame.shape[1]}x{frame.shape[0]} | '
+                    f'{fps:4.1f} Hz | tuổi={(now - ts) * 1000:.0f} ms'
+                )
         for name, topic in self.tactile:
             entry = tactile.get(name)
             bg_state = 'có bg' if name in bg_names else 'chưa có bg'
             if entry is None:
-                print(f'  [THIẾU] {name:<14} ({topic}) | {bg_state}')
+                print(f'  {tag_map["MISSING"]} {name:<14} ({topic}) | {bg_state}')
             else:
                 frame, ts = entry
+                fps = compute_rolling_fps(tactile_stamps[name], now)
+                health = classify_stream_health(ts, now, fps, self.args.stale_timeout, self.args.min_cam_fps)
                 print(
-                    f'  [OK]    {name:<14} {frame.shape[1]}x{frame.shape[0]} | '
-                    f'tuổi={(now - ts) * 1000:.0f} ms | {bg_state}'
+                    f'  {tag_map[health]} {name:<14} {frame.shape[1]}x{frame.shape[0]} | '
+                    f'{fps:4.1f} Hz | tuổi={(now - ts) * 1000:.0f} ms | {bg_state}'
                 )
         if latest_joints is None:
-            print('  [THIẾU] joint_states')
+            print('  [THIẾU]   joint_states')
         else:
             qpos, _, ts = latest_joints
+            j_age = now - ts
+            j_tag = '[STALE]  ' if j_age > self.args.stale_timeout else '[OK]     '
             print(
-                f'  [OK]    joint_states   tuổi={(now - ts) * 1000:.0f} ms | '
+                f'  {j_tag} joint_states   tuổi={j_age * 1000:.0f} ms | '
                 f'q={np.round(qpos, 3).tolist()}'
             )
         if latest_cmd is None:
-            print('  [INFO]  command        chưa nhận (nếu chưa bật bám thì sẽ fallback qpos)')
+            print('  [INFO]    command        chưa nhận (nếu chưa bật bám thì sẽ fallback qpos)')
         else:
             _, hold_arm, hold_gripper, ts = latest_cmd
             age = now - ts
             if age > self.args.stale_timeout:
-                tag = '[STALE]'
+                tag = '[STALE]  '
             elif hold_arm and hold_gripper:
-                tag = '[HOLD] '
+                tag = '[HOLD]   '
             else:
-                tag = '[OK]   '
+                tag = '[OK]     '
             print(
                 f'  {tag} command        tuổi={age * 1000:.0f} ms | '
                 f'hold_arm={hold_arm} hold_gripper={hold_gripper}'
@@ -378,18 +617,50 @@ class EpisodeRecorder(Node):
             print(f'  [OK] Đã lưu ảnh nền {name} ({len(frames)} frame, {bg.shape[1]}x{bg.shape[0]})')
 
     def start_recording(self) -> bool:
-        now = time.monotonic()
+        low_fps_streams: list[tuple[str, float]] = []
         with self.lock:
+            now = time.monotonic()
             issues = self._missing_or_stale(now)
             if issues:
-                print('Chưa thể bắt đầu ghi — stream thiếu/trễ: ' + ', '.join(issues))
-                return False
-            self.samples = []
-            self.dropped_ticks = 0
-            self.record_error = None
-            self.last_progress_at = now
-            self.recording = True
+                error_msg = 'Chưa thể bắt đầu ghi — stream thiếu/trễ: ' + ', '.join(issues)
+            else:
+                error_msg = None
+                if self.args.min_cam_fps > 0.0:
+                    for name, _ in self.cameras:
+                        entry = self.latest_images.get(name)
+                        ts = entry[1] if entry is not None else None
+                        fps = compute_rolling_fps(self.image_stamps[name], now)
+                        if (
+                            classify_stream_health(
+                                ts, now, fps, self.args.stale_timeout, self.args.min_cam_fps
+                            )
+                            == 'LOW_FPS'
+                        ):
+                            low_fps_streams.append((name, fps))
+                    for name, _ in self.tactile:
+                        entry = self.latest_tactile.get(name)
+                        ts = entry[1] if entry is not None else None
+                        fps = compute_rolling_fps(self.tactile_stamps[name], now)
+                        if (
+                            classify_stream_health(
+                                ts, now, fps, self.args.stale_timeout, self.args.min_cam_fps
+                            )
+                            == 'LOW_FPS'
+                        ):
+                            low_fps_streams.append((name, fps))
+                self.samples = []
+                self.dropped_ticks = 0
+                self.record_error = None
+                self.last_progress_at = now
+                self.last_drop_alert_at = -float('inf')
+                self.recording = True
+        if error_msg is not None:
+            print(error_msg)
+            return False
         print('>>> BẮT ĐẦU GHI. Nhấn Enter lần nữa để dừng.', flush=True)
+        if low_fps_streams:
+            summary = format_stream_fps_summary(low_fps_streams, self.args.min_cam_fps)
+            print(f'[CẢNH BÁO] Camera đang FPS thấp: {summary}', flush=True)
         return True
 
     def stop_recording(self) -> tuple[list[dict], int, str | None]:
@@ -442,7 +713,25 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--rate', type=float, default=20.0)
     parser.add_argument('--resize', default='', help='Resize ảnh trước khi lưu, dạng WxH (ví dụ 320x240).')
     parser.add_argument('--compression', choices=('lzf', 'gzip', 'none'), default='lzf')
+    parser.add_argument(
+        '--image-qos',
+        choices=('reliable', 'best_effort'),
+        default='reliable',
+        help='QoS reliability cho topic camera (reliable khớp mặc định RealSense; best_effort khớp publisher SENSOR_DATA).',
+    )
+    parser.add_argument(
+        '--tactile-qos',
+        choices=('best_effort', 'reliable'),
+        default='best_effort',
+        help='QoS reliability cho topic tactile (best_effort tương thích cả publisher SENSOR_DATA lẫn RELIABLE).',
+    )
     parser.add_argument('--stale-timeout', type=float, default=0.35)
+    parser.add_argument(
+        '--min-cam-fps',
+        type=float,
+        default=15.0,
+        help='Ngưỡng FPS tối thiểu cho cảnh báo LOW_FPS (Hz); đặt 0 để tắt kiểm tra LOW_FPS.',
+    )
     parser.add_argument('--require-command', action='store_true', help='Bắt buộc phải có luồng TeleopCommand khi ghi.')
     return parser
 

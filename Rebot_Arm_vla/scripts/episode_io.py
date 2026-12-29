@@ -21,6 +21,7 @@ JOINT_NAMES = (
     'joint6',
     'gripper_joint1',
 )
+MAX_SYNC_SKEW_WARN_MS = 100.0
 _EPISODE_RE = re.compile(r'^episode_(\d+)\.hdf5$')
 
 
@@ -162,7 +163,8 @@ def save_episode_hdf5(
             root.attrs['created_at'] = str(
                 metadata.get('created_at', datetime.now(timezone.utc).isoformat())
             )
-            root.attrs['max_sync_skew_ms'] = float(max(skews, default=0.0))
+            skew_arr = np.asarray(skews, dtype=np.float64)
+            root.attrs['max_sync_skew_ms'] = float(np.max(skew_arr)) if skew_arr.size else 0.0
             root.attrs['dropped_ticks'] = int(metadata.get('dropped_ticks', 0))
 
             root.create_dataset('timestamps', data=timestamps)
@@ -226,7 +228,7 @@ def _analyze_video_dataset(ds: h5py.Dataset) -> dict[str, Any]:
     }
 
 
-def inspect_hdf5(path: Path) -> dict[str, Any]:
+def inspect_hdf5(path: Path, max_sync_skew_ms: float = MAX_SYNC_SKEW_WARN_MS) -> dict[str, Any]:
     """Validate an episode HDF5 file and return structured diagnostics."""
     path = Path(path).expanduser()
     issues: list[str] = []
@@ -265,6 +267,52 @@ def inspect_hdf5(path: Path) -> dict[str, Any]:
             issues.append('Phát hiện giá trị NaN/Inf trong timestamps/action/qpos/qvel.')
         if num_frames > 1 and np.any(np.diff(timestamps) <= 0):
             issues.append('timestamps không tăng đơn điệu.')
+
+        if 'dropped_ticks' in attrs:
+            raw_dropped = attrs['dropped_ticks']
+            if isinstance(raw_dropped, (bool, np.bool_)):
+                issues.append(f'Giá trị dropped_ticks không hợp lệ ({raw_dropped!r}).')
+            elif isinstance(raw_dropped, (int, np.integer)):
+                dropped_ticks = int(raw_dropped)
+                if dropped_ticks < 0:
+                    issues.append(f'Giá trị dropped_ticks âm không hợp lệ ({dropped_ticks}).')
+                elif dropped_ticks > 0:
+                    issues.append(
+                        f'Có {dropped_ticks} tick bị drop khi ghi (mất/trễ stream — không nên dùng để train).'
+                    )
+            elif isinstance(raw_dropped, (float, np.floating)):
+                dropped_float = float(raw_dropped)
+                if not np.isfinite(dropped_float):
+                    issues.append(f'Giá trị dropped_ticks không hữu hạn ({raw_dropped!r}).')
+                elif not dropped_float.is_integer():
+                    issues.append(f'Giá trị dropped_ticks không phải số nguyên ({raw_dropped!r}).')
+                elif dropped_float < 0:
+                    issues.append(f'Giá trị dropped_ticks âm không hợp lệ ({int(dropped_float)}).')
+                elif dropped_float > 0:
+                    issues.append(
+                        f'Có {int(dropped_float)} tick bị drop khi ghi (mất/trễ stream — không nên dùng để train).'
+                    )
+            else:
+                issues.append(f'Giá trị dropped_ticks không hợp lệ ({raw_dropped!r}).')
+
+        if 'max_sync_skew_ms' in attrs:
+            raw_skew = attrs['max_sync_skew_ms']
+            if isinstance(raw_skew, (bool, np.bool_)) or not isinstance(
+                raw_skew, (int, float, np.integer, np.floating)
+            ):
+                issues.append(f'Giá trị max_sync_skew_ms không hợp lệ ({raw_skew!r}).')
+            else:
+                sync_skew_ms = float(raw_skew)
+                if not np.isfinite(sync_skew_ms):
+                    issues.append(f'Độ lệch đồng bộ tối đa không hữu hạn ({sync_skew_ms}).')
+                elif sync_skew_ms < 0.0:
+                    issues.append(
+                        f'Độ lệch đồng bộ tối đa âm không hợp lệ ({sync_skew_ms:.1f} ms).'
+                    )
+                elif sync_skew_ms > max_sync_skew_ms:
+                    issues.append(
+                        f'Độ lệch đồng bộ tối đa quá cao ({sync_skew_ms:.1f} ms > {max_sync_skew_ms:.1f} ms).'
+                    )
 
         action_span = np.ptp(action, axis=0) if num_frames > 0 else np.zeros(7)
         if num_frames > 1 and float(np.max(action_span)) < 1e-4:

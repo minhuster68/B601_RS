@@ -93,14 +93,31 @@ def _make_launch_stubs() -> dict[str, types.ModuleType]:
 
 def _make_recorder_stubs() -> dict[str, types.ModuleType]:
     class _Node:
-        pass
+        def __init__(self, name):
+            self.node_name = name
+            self.subscriptions = []
+            self.timers = []
+
+        def create_subscription(self, msg_type, topic, cb, qos):
+            self.subscriptions.append((msg_type, topic, cb, qos))
+            return object()
+
+        def create_timer(self, period, cb):
+            self.timers.append((period, cb))
+            return object()
+
+        def create_client(self, srv_type, srv_name):
+            return object()
 
     class _QoSProfile:
         def __init__(self, *args, **kwargs):
-            pass
+            self.depth = kwargs.get('depth')
+            self.reliability = kwargs.get('reliability')
+            self.durability = kwargs.get('durability')
 
     class _Policy:
         BEST_EFFORT = 0
+        RELIABLE = 1
         VOLATILE = 0
 
     rclpy_pkg = types.ModuleType('rclpy')
@@ -138,6 +155,39 @@ def _make_recorder_stubs() -> dict[str, types.ModuleType]:
         'std_srvs': std_srvs_pkg,
         'std_srvs.srv': std_srvs_srv,
     }
+
+
+def _load_module_with_forced_stubs(module_name: str, file_path: Path, stubs: dict[str, types.ModuleType]):
+    saved_modules: dict[str, types.ModuleType | None] = {}
+    inserted_path = False
+    scripts_str = str(SCRIPTS_DIR)
+    if scripts_str not in sys.path:
+        sys.path.insert(0, scripts_str)
+        inserted_path = True
+    try:
+        for name, mod in stubs.items():
+            saved_modules[name] = sys.modules.get(name)
+            sys.modules[name] = mod
+        spec = importlib.util.spec_from_file_location(module_name, file_path)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        for name, prev in saved_modules.items():
+            if prev is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = prev
+        if inserted_path and scripts_str in sys.path:
+            sys.path.remove(scripts_str)
+
+
+@pytest.fixture(scope='module')
+def stubbed_recorder_mod():
+    return _load_module_with_forced_stubs(
+        'test_episode_recorder_stubbed', RECORDER_PATH, _make_recorder_stubs()
+    )
 
 
 @pytest.fixture(scope='module')
@@ -412,3 +462,224 @@ def test_describe_follow_state(recorder_mod):
 )
 def test_parse_follow_command(recorder_mod, line, expected):
     assert recorder_mod.parse_follow_command(line) == expected
+
+
+def test_compute_rolling_fps(recorder_mod):
+    compute_fps = recorder_mod.compute_rolling_fps
+    assert compute_fps([], now=10.0) == 0.0
+    assert compute_fps([10.0], now=10.0) == 0.0
+    assert compute_fps([10.0, 10.0], now=10.0) == 0.0
+    assert compute_fps([9.0, 9.5, 10.0], now=10.0, window_sec=0.0) == 0.0
+    assert compute_fps([9.0, 9.5, 10.0], now=10.0, window_sec=-1.0) == 0.0
+    # 30 Hz stream: 31 samples over 1.0s
+    ts_30 = [9.0 + i / 30.0 for i in range(31)]
+    assert compute_fps(ts_30, now=10.0, window_sec=2.0) == pytest.approx(30.0)
+    # Only recent entries within window are counted; trailing gap extends span to now
+    ts_gap = [5.0, 8.5, 8.6, 8.7]  # with now=10.0, window=2.0 -> recent=[8.5, 8.6, 8.7], span=1.5
+    assert compute_fps(ts_gap, now=10.0, window_sec=2.0) == pytest.approx(2.0 / 1.5)
+    # All timestamps outside window
+    assert compute_fps([1.0, 2.0, 3.0], now=10.0, window_sec=2.0) == 0.0
+    # Future timestamps (t > now) are ignored
+    assert compute_fps([9.0, 9.5, 10.0, 10.5], now=10.0, window_sec=2.0) == pytest.approx(2.0)
+    # Exact cutoff boundary (t == now - window_sec) is included
+    assert compute_fps([8.0, 9.0, 10.0], now=10.0, window_sec=2.0) == pytest.approx(1.0)
+    # 2-frame startup ramp
+    assert compute_fps([9.9, 9.95], now=10.0, window_sec=2.0) == pytest.approx(10.0)
+    # Unsorted timestamps are handled safely
+    assert compute_fps([9.6, 9.2, 10.0, 9.4, 9.8], now=10.0, window_sec=2.0) == pytest.approx(5.0)
+
+
+def test_classify_stream_health(recorder_mod):
+    classify = recorder_mod.classify_stream_health
+    assert classify(None, 10.0, 0.0, 0.35, 15.0) == 'MISSING'
+    assert classify(9.6, 10.0, 30.0, 0.35, 15.0) == 'STALE'
+    assert classify(9.65, 10.0, 30.0, 0.35, 15.0) == 'OK'
+    assert classify(9.9, 10.0, 14.9, 0.35, 15.0) == 'LOW_FPS'
+    assert classify(9.9, 10.0, 15.0, 0.35, 15.0) == 'OK'
+    # min_fps == 0 disables LOW_FPS
+    assert classify(9.9, 10.0, 1.0, 0.35, 0.0) == 'OK'
+
+
+def test_evaluate_health_transition(recorder_mod):
+    eval_tr = recorder_mod.evaluate_health_transition
+    # Suppress startup warm-up LOW_FPS from None or MISSING when sample_count < 3 or span_sec < 0.5
+    assert eval_tr(None, 'LOW_FPS', sample_count=1, span_sec=1.0) == (None, None)
+    assert eval_tr(None, 'LOW_FPS', sample_count=2, span_sec=1.0) == (None, None)
+    assert eval_tr('MISSING', 'LOW_FPS', sample_count=2, span_sec=1.0) == ('MISSING', None)
+    assert eval_tr(None, 'LOW_FPS', sample_count=3, span_sec=0.49) == (None, None)
+    assert eval_tr('MISSING', 'LOW_FPS', sample_count=5, span_sec=0.2) == ('MISSING', None)
+    assert eval_tr(None, 'LOW_FPS', sample_count=3, span_sec=0.5) == ('LOW_FPS', 'WARN')
+    assert eval_tr('MISSING', 'LOW_FPS', sample_count=3, span_sec=0.6) == ('LOW_FPS', 'WARN')
+    # From OK, LOW_FPS still warns immediately without warm-up suppression
+    assert eval_tr('OK', 'LOW_FPS', sample_count=1, span_sec=0.1) == ('LOW_FPS', 'WARN')
+    # Same state -> no alert
+    assert eval_tr('OK', 'OK') == ('OK', None)
+    assert eval_tr('STALE', 'STALE') == ('STALE', None)
+    assert eval_tr('LOW_FPS', 'LOW_FPS') == ('LOW_FPS', None)
+    assert eval_tr('MISSING', 'MISSING') == ('MISSING', None)
+    # MISSING never emits WARN
+    assert eval_tr(None, 'MISSING') == ('MISSING', None)
+    assert eval_tr('STALE', 'MISSING') == ('MISSING', None)
+    # Transitions to STALE / LOW_FPS warn
+    assert eval_tr('OK', 'STALE') == ('STALE', 'WARN')
+    assert eval_tr('OK', 'LOW_FPS') == ('LOW_FPS', 'WARN')
+    assert eval_tr('LOW_FPS', 'STALE') == ('STALE', 'WARN')
+    assert eval_tr('STALE', 'LOW_FPS') == ('LOW_FPS', 'WARN')
+    # Recovery only from STALE / LOW_FPS
+    assert eval_tr(None, 'OK') == ('OK', None)
+    assert eval_tr('MISSING', 'OK') == ('OK', None)
+    assert eval_tr('STALE', 'OK') == ('OK', 'RECOVER')
+    assert eval_tr('LOW_FPS', 'OK') == ('OK', 'RECOVER')
+
+
+def test_format_stream_alert_and_fps_summary(recorder_mod):
+    fmt_alert = recorder_mod.format_stream_alert
+    assert fmt_alert('cam_ext', 'RECOVER', 'OK', fps=29.8, age_ms=20.0, min_fps=15.0) == (
+        '[OK CAM] cam_ext đã hồi phục (29.8 Hz)'
+    )
+    assert fmt_alert('cam_ext', 'WARN', 'STALE', fps=0.0, age_ms=512.4, min_fps=15.0) == (
+        '[CẢNH BÁO CAM] cam_ext: mất khung hình / STALE (trễ 512 ms, 0.0 Hz)'
+    )
+    assert fmt_alert('cam_ext', 'WARN', 'STALE', fps=0.0, age_ms=None, min_fps=15.0) == (
+        '[CẢNH BÁO CAM] cam_ext: mất khung hình / STALE (trễ 0 ms, 0.0 Hz)'
+    )
+    assert fmt_alert('cam_wrist', 'WARN', 'LOW_FPS', fps=8.2, age_ms=10.0, min_fps=15.0) == (
+        '[CẢNH BÁO CAM] cam_wrist: FPS thấp / LOW_FPS (8.2 Hz < 15.0 Hz)'
+    )
+    # Rounding artifact avoided when fps rounds to min_fps at 1 decimal
+    assert fmt_alert('cam_wrist', 'WARN', 'LOW_FPS', fps=14.96, age_ms=10.0, min_fps=15.0) == (
+        '[CẢNH BÁO CAM] cam_wrist: FPS thấp / LOW_FPS (14.96 Hz < 15.0 Hz)'
+    )
+    with pytest.raises(ValueError, match='Unexpected'):
+        fmt_alert('cam_ext', 'UNKNOWN', 'OK', fps=10.0, age_ms=0.0, min_fps=15.0)
+
+    fmt_summary = recorder_mod.format_stream_fps_summary
+    assert fmt_summary([('cam_ext', 29.9), ('cam_wrist', 8.4)], min_fps=15.0) == (
+        'cam_ext=29.9Hz cam_wrist=8.4Hz(!)'
+    )
+    assert fmt_summary([('cam_ext', 14.96), ('cam_wrist', 15.0)], min_fps=15.0) == (
+        'cam_ext=14.96Hz(!) cam_wrist=15.0Hz'
+    )
+    assert fmt_summary([('cam_ext', 5.0), ('cam_wrist', 8.4)], min_fps=0.0) == (
+        'cam_ext=5.0Hz cam_wrist=8.4Hz'
+    )
+
+
+def test_build_parser_options(recorder_mod):
+    parser = recorder_mod.build_parser()
+    defaults = parser.parse_args([])
+    assert defaults.min_cam_fps == 15.0
+    assert defaults.image_qos == 'reliable'
+    assert defaults.tactile_qos == 'best_effort'
+
+    parsed = parser.parse_args([
+        '--min-cam-fps', '24.5',
+        '--image-qos', 'best_effort',
+        '--tactile-qos', 'reliable',
+    ])
+    assert parsed.min_cam_fps == 24.5
+    assert parsed.image_qos == 'best_effort'
+    assert parsed.tactile_qos == 'reliable'
+    assert parser.parse_args(['--min-cam-fps', '0']).min_cam_fps == 0.0
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(['--image-qos', 'invalid'])
+    with pytest.raises(SystemExit):
+        parser.parse_args(['--tactile-qos', 'invalid'])
+
+
+@pytest.mark.parametrize(
+    'extra_args',
+    [
+        ['--rate', 'nan'],
+        ['--rate', 'inf'],
+        ['--rate', '-1'],
+        ['--min-cam-fps', 'nan'],
+        ['--min-cam-fps', 'inf'],
+        ['--min-cam-fps', '-0.1'],
+        ['--stale-timeout', 'nan'],
+        ['--stale-timeout', 'inf'],
+        ['--stale-timeout', '0'],
+        ['--stale-timeout', '-0.5'],
+    ],
+)
+def test_recorder_rejects_non_finite_and_invalid_args(stubbed_recorder_mod, extra_args):
+    args = stubbed_recorder_mod.build_parser().parse_args(extra_args)
+    with pytest.raises(ValueError):
+        stubbed_recorder_mod.EpisodeRecorder(args)
+
+
+def test_recorder_qos_wiring_and_health_check_transitions(stubbed_recorder_mod, monkeypatch, capsys):
+    import numpy as np
+
+    args = stubbed_recorder_mod.build_parser().parse_args([
+        '--cameras', 'cam_ext:/cam_ext/image',
+        '--tactile', 'tac_l:/tac_l/image',
+        '--min-cam-fps', '15.0',
+        '--stale-timeout', '0.35',
+    ])
+    rec = stubbed_recorder_mod.EpisodeRecorder(args)
+    qos_by_topic = {topic: qos.reliability for _, topic, _, qos in rec.subscriptions}
+    assert qos_by_topic['/cam_ext/image'] == stubbed_recorder_mod.ReliabilityPolicy.RELIABLE
+    assert qos_by_topic['/tac_l/image'] == stubbed_recorder_mod.ReliabilityPolicy.BEST_EFFORT
+    assert qos_by_topic[rec.joint_topic] == stubbed_recorder_mod.ReliabilityPolicy.BEST_EFFORT
+    assert qos_by_topic[rec.command_topic] == stubbed_recorder_mod.ReliabilityPolicy.BEST_EFFORT
+
+    fake_now = [100.0]
+    monkeypatch.setattr(stubbed_recorder_mod.time, 'monotonic', lambda: fake_now[0])
+    dummy_frame = np.zeros((4, 4, 3), dtype=np.uint8)
+
+    # Seed healthy streams (30 Hz over 1.0s)
+    stamps_ok = [99.0 + i / 30.0 for i in range(31)]
+    rec.latest_images['cam_ext'] = (dummy_frame, 100.0)
+    rec.image_stamps['cam_ext'].extend(stamps_ok)
+    rec.latest_tactile['tac_l'] = (dummy_frame, 100.0)
+    rec.tactile_stamps['tac_l'].extend(stamps_ok)
+
+    rec._on_health_check()
+    assert rec._stream_health[('camera', 'cam_ext')] == 'OK'
+    assert rec._stream_health[('tactile', 'tac_l')] == 'OK'
+    assert capsys.readouterr().out == ''
+
+    # Skips checks while recording=True
+    fake_now[0] = 101.0
+    rec.recording = True
+    rec._on_health_check()
+    assert rec._stream_health[('camera', 'cam_ext')] == 'OK'
+    assert capsys.readouterr().out == ''
+
+    # Idle again -> STALE warning emitted
+    rec.recording = False
+    rec._on_health_check()
+    out = capsys.readouterr().out
+    assert rec._stream_health[('camera', 'cam_ext')] == 'STALE'
+    assert '[CẢNH BÁO CAM] cam_ext: mất khung hình / STALE' in out
+
+    # Recover -> RECOVER message emitted
+    fake_now[0] = 102.0
+    stamps_recover = [101.0 + i / 30.0 for i in range(31)]
+    rec.image_stamps['cam_ext'].clear()
+    rec.image_stamps['cam_ext'].extend(stamps_recover)
+    rec.latest_images['cam_ext'] = (dummy_frame, 102.0)
+    rec.tactile_stamps['tac_l'].clear()
+    rec.tactile_stamps['tac_l'].extend(stamps_recover)
+    rec.latest_tactile['tac_l'] = (dummy_frame, 102.0)
+    rec._on_health_check()
+    out = capsys.readouterr().out
+    assert rec._stream_health[('camera', 'cam_ext')] == 'OK'
+    assert '[OK CAM] cam_ext đã hồi phục' in out
+
+    # Non-blocking LOW_FPS warning on start_recording()
+    fake_now[0] = 103.0
+    stamps_low = [102.0, 102.25, 102.5, 102.75, 103.0]  # 4 Hz
+    rec.image_stamps['cam_ext'].clear()
+    rec.image_stamps['cam_ext'].extend(stamps_low)
+    rec.latest_images['cam_ext'] = (dummy_frame, 103.0)
+    rec.latest_tactile['tac_l'] = (dummy_frame, 103.0)
+    rec.tactile_stamps['tac_l'].clear()
+    rec.tactile_stamps['tac_l'].extend([102.0 + i / 30.0 for i in range(31)])
+    rec.latest_joints = (np.zeros(7, dtype=np.float32), np.zeros(7, dtype=np.float32), 103.0)
+    assert rec.start_recording() is True
+    start_out = capsys.readouterr().out
+    assert '>>> BẮT ĐẦU GHI' in start_out
+    assert '[CẢNH BÁO] Camera đang FPS thấp: cam_ext=4.0Hz(!)' in start_out
