@@ -11,7 +11,6 @@ from pathlib import Path
 import pytest
 
 NOTEBOOK_PATH = Path(__file__).resolve().parents[1] / "notebooks" / "train_colab.ipynb"
-DATASET_DIR = Path("/home/minh/b601_datasets/lerobot_pick_corner_bracket")
 
 
 def _load_notebook() -> dict:
@@ -251,6 +250,8 @@ def test_build_train_cmd_act_fresh_and_no_eval(tmp_path: Path):
     assert "--trackio.enable=false" in cmd
     assert "--dataset.eval_split=0.1" in cmd
     assert "--eval_steps=2000" in cmd
+    assert "--dataset.image_transforms.enable=false" in cmd
+    assert not any(arg.startswith("--policy.vision_backbone=") for arg in cmd)
     assert "--wandb" not in " ".join(cmd)
 
     cmd_noeval = build_train_cmd(
@@ -312,10 +313,93 @@ def test_build_train_cmd_smolvla_fresh(tmp_path: Path):
     assert "--policy.type=smolvla" not in cmd
     assert not any(arg.startswith("--policy.empty_cameras") for arg in cmd)
     assert f"--rename_map={rm}" in cmd
+    assert "--dataset.image_transforms.enable=false" in cmd
     assert "--accelerator.mixed_precision=bf16" in cmd
     assert "--policy.use_amp=true" in cmd
     assert "--policy.push_to_hub=false" in cmd
     assert "--trackio.enable=false" in cmd
+
+
+def test_build_train_cmd_image_augment_and_high_res_backbone(tmp_path: Path):
+    h = _load_cell6_helpers()
+    build_train_cmd = h["build_train_cmd"]
+
+    # ACT fresh with image augmentation + high-res ResNet50 dilated backbone.
+    act_hr_cmd = build_train_cmd(
+        policy_type="act",
+        dataset_repo_id="local/b601_pick_corner_bracket",
+        dataset_root="/content/datasets/lerobot_pick_corner_bracket",
+        output_dir=tmp_path / "out_act_hr",
+        job_name="act_hr_v1",
+        batch_size=16,
+        steps=40000,
+        save_freq=10000,
+        enable_image_augment=True,
+        act_high_res_backbone=True,
+    )
+    assert "--dataset.image_transforms.enable=true" in act_hr_cmd
+    assert "--policy.vision_backbone=resnet50" in act_hr_cmd
+    assert "--policy.pretrained_backbone_weights=ResNet50_Weights.IMAGENET1K_V2" in act_hr_cmd
+    assert "--policy.replace_final_stride_with_dilation=1" in act_hr_cmd
+    assert not any("resnet18" in arg for arg in act_hr_cmd)
+
+    # SmolVLA fresh ignores act_high_res_backbone but respects enable_image_augment.
+    rm = '{"observation.images.cam_ext":"observation.images.camera1","observation.images.cam_wrist":"observation.images.camera2"}'
+    smol_aug_cmd = build_train_cmd(
+        policy_type="smolvla",
+        dataset_repo_id="local/b601_pick_corner_bracket",
+        dataset_root="/content/datasets/lerobot_pick_corner_bracket",
+        output_dir=tmp_path / "out_smol_aug",
+        job_name="smol_aug_v1",
+        batch_size=8,
+        steps=20000,
+        save_freq=10000,
+        smolvla_base_path="lerobot/smolvla_base",
+        smolvla_rename_map=rm,
+        enable_image_augment=True,
+        act_high_res_backbone=True,
+    )
+    assert "--dataset.image_transforms.enable=true" in smol_aug_cmd
+    assert not any(arg.startswith("--policy.vision_backbone=") for arg in smol_aug_cmd)
+    assert not any(arg.startswith("--policy.pretrained_backbone_weights=") for arg in smol_aug_cmd)
+    assert not any(arg.startswith("--policy.replace_final_stride_with_dilation=") for arg in smol_aug_cmd)
+
+    # SmolVLA fresh with augmentation disabled emits explicit false.
+    smol_no_aug_cmd = build_train_cmd(
+        policy_type="smolvla",
+        dataset_repo_id="local/b601_pick_corner_bracket",
+        dataset_root="/content/datasets/lerobot_pick_corner_bracket",
+        output_dir=tmp_path / "out_smol_no_aug",
+        job_name="smol_no_aug_v1",
+        batch_size=8,
+        steps=20000,
+        save_freq=10000,
+        smolvla_base_path="lerobot/smolvla_base",
+        smolvla_rename_map=rm,
+        enable_image_augment=False,
+    )
+    assert "--dataset.image_transforms.enable=false" in smol_no_aug_cmd
+
+    # Resume inherits image_transforms and backbone from checkpoint train_config.json.
+    cfg_path = tmp_path / "checkpoints" / "010000" / "pretrained_model" / "train_config.json"
+    resume_cmd = build_train_cmd(
+        policy_type="act",
+        dataset_repo_id="local/b601_pick_corner_bracket",
+        dataset_root="/content/datasets/lerobot_pick_corner_bracket",
+        output_dir=tmp_path / "out_resume_hr",
+        job_name="act_hr_v1",
+        batch_size=16,
+        steps=50000,
+        save_freq=10000,
+        resume=True,
+        resume_config_path=cfg_path,
+        enable_image_augment=True,
+        act_high_res_backbone=True,
+    )
+    assert not any(arg.startswith("--dataset.image_transforms.enable=") for arg in resume_cmd)
+    assert not any(arg.startswith("--policy.vision_backbone=") for arg in resume_cmd)
+    assert not any(arg.startswith("--policy.pretrained_backbone_weights=") for arg in resume_cmd)
+    assert not any(arg.startswith("--policy.replace_final_stride_with_dilation=") for arg in resume_cmd)
 
 
 def test_build_train_cmd_resume_and_drive_guard(tmp_path: Path):
@@ -513,6 +597,8 @@ def test_run_training_log_lifecycle_fresh_and_resume(tmp_path: Path, monkeypatch
                 "SYNC_INTERVAL_SEC": 60,
                 "SMOLVLA_BASE_PATH": "lerobot/smolvla_base",
                 "SMOLVLA_RENAME_MAP": "",
+                "ENABLE_IMAGE_AUGMENT": False,
+                "ACT_HIGH_RES_BACKBONE": False,
             }
         )
         return h
@@ -704,12 +790,57 @@ def test_sync_completed_checkpoints_and_log(tmp_path: Path):
     assert not any(p.name.startswith(".") for p in drive_log.parent.iterdir())
 
 
+def test_cell2_config_warnings(capsys):
+    import re
+
+    nb = _load_notebook()
+    cell = next(c for c in nb["cells"] if c.get("id") == "cell-2-config")
+    base_src = _cell_source(cell)
+
+    def _run_cell2(**overrides) -> str:
+        src = base_src
+        for key, val in overrides.items():
+            src, count = re.subn(
+                rf"^{key}\s*=\s*[^#\n]+",
+                f"{key} = {val!r}  ",
+                src,
+                count=1,
+                flags=re.MULTILINE,
+            )
+            assert count == 1, f"Did not find parameter {key} in Cell 2"
+        ns: dict = {}
+        exec(src, ns)
+        return capsys.readouterr().out
+
+    # SmolVLA + ACT_HIGH_RES_BACKBONE=True -> prints note, does not raise.
+    smol_out = _run_cell2(POLICY_TYPE="smolvla", ACT_HIGH_RES_BACKBONE=True)
+    assert "ACT_HIGH_RES_BACKBONE" in smol_out
+    assert "SmolVLA" in smol_out
+    assert "Cấu hình hợp lệ!" in smol_out
+
+    # ACT + ACT_HIGH_RES_BACKBONE=True + BATCH_SIZE=16 -> prints VRAM/OOM warning, does not raise.
+    act_out = _run_cell2(POLICY_TYPE="act", ACT_HIGH_RES_BACKBONE=True, BATCH_SIZE=16)
+    assert "OOM" in act_out
+    assert "VRAM" in act_out
+    assert "2.402" in act_out or "2,402" in act_out
+    assert "need_weights=True" in act_out
+    assert "BATCH_SIZE=2" in act_out
+    assert "ResNet50_Weights.IMAGENET1K_V2" in act_out
+    assert "Cấu hình hợp lệ!" in act_out
+
+
 def test_lerobot_071_cli_parse_dry_run(tmp_path: Path):
     lerobot = pytest.importorskip("lerobot")
     if getattr(lerobot, "__version__", None) != "0.7.1":
         pytest.skip(f"Requires lerobot 0.7.1 (found {getattr(lerobot, '__version__', None)})")
-    if not DATASET_DIR.is_dir():
-        pytest.skip(f"Local dataset not found: {DATASET_DIR}")
+
+    dummy_dataset_dir = tmp_path / "dummy_dataset"
+    dummy_dataset_dir.mkdir()
+
+    import torchvision.models
+
+    weight_enum = torchvision.models.get_weight("ResNet50_Weights.IMAGENET1K_V2")
+    assert weight_enum is not None
 
     import lerobot.policies  # noqa: F401
     from lerobot.configs import parser
@@ -735,7 +866,7 @@ def test_lerobot_071_cli_parse_dry_run(tmp_path: Path):
     act_cmd = build_train_cmd(
         policy_type="act",
         dataset_repo_id="local/b601_pick_corner_bracket",
-        dataset_root=DATASET_DIR,
+        dataset_root=dummy_dataset_dir,
         output_dir=tmp_path / "act_fresh_out",
         job_name="act_dry_run",
         batch_size=16,
@@ -766,7 +897,7 @@ def test_lerobot_071_cli_parse_dry_run(tmp_path: Path):
     resume_cmd = build_train_cmd(
         policy_type="act",
         dataset_repo_id="local/b601_pick_corner_bracket",
-        dataset_root=DATASET_DIR,
+        dataset_root=dummy_dataset_dir,
         output_dir=tmp_path / "act_resume_out",
         job_name="act_dry_run",
         batch_size=16,
@@ -778,7 +909,7 @@ def test_lerobot_071_cli_parse_dry_run(tmp_path: Path):
     resumed_cfg = _parse(resume_cmd)
     assert resumed_cfg.resume is True
     assert resumed_cfg.steps == 50000
-    assert Path(resumed_cfg.dataset.root) == DATASET_DIR
+    assert Path(resumed_cfg.dataset.root) == dummy_dataset_dir
     assert resumed_cfg.checkpoint_path == ckpt_pretrained.parent
     assert resumed_cfg.accelerator.mixed_precision == "bf16"
     assert resumed_cfg.policy.push_to_hub is False
@@ -808,7 +939,7 @@ def test_lerobot_071_cli_parse_dry_run(tmp_path: Path):
     smol_cmd = build_train_cmd(
         policy_type="smolvla",
         dataset_repo_id="local/b601_pick_corner_bracket",
-        dataset_root=DATASET_DIR,
+        dataset_root=dummy_dataset_dir,
         output_dir=tmp_path / "smol_fresh_out",
         job_name="smol_dry_run",
         batch_size=8,
@@ -821,10 +952,12 @@ def test_lerobot_071_cli_parse_dry_run(tmp_path: Path):
         device="cpu",
         smolvla_base_path=str(smol_dir),
         smolvla_rename_map=rm,
+        enable_image_augment=True,
     )
     smol_cfg = _parse(smol_cmd)
     assert smol_cfg.policy.type == "smolvla"
     assert smol_cfg.policy.pretrained_path == smol_dir
+    assert smol_cfg.dataset.image_transforms.enable is True
     assert smol_cfg.rename_map == {
         "observation.images.cam_ext": "observation.images.camera1",
         "observation.images.cam_wrist": "observation.images.camera2",
@@ -839,7 +972,7 @@ def test_lerobot_071_cli_parse_dry_run(tmp_path: Path):
     smol_resume_cmd = build_train_cmd(
         policy_type="smolvla",
         dataset_repo_id="local/b601_pick_corner_bracket",
-        dataset_root=DATASET_DIR,
+        dataset_root=dummy_dataset_dir,
         output_dir=tmp_path / "smol_resume_out",
         job_name="smol_dry_run",
         batch_size=8,
@@ -860,7 +993,7 @@ def test_lerobot_071_cli_parse_dry_run(tmp_path: Path):
     noeval_cmd = build_train_cmd(
         policy_type="act",
         dataset_repo_id="local/b601_pick_corner_bracket",
-        dataset_root=DATASET_DIR,
+        dataset_root=dummy_dataset_dir,
         output_dir=tmp_path / "act_noeval_out",
         job_name="act_dry_run",
         batch_size=16,
@@ -875,3 +1008,92 @@ def test_lerobot_071_cli_parse_dry_run(tmp_path: Path):
     assert noeval_cfg.dataset.eval_split == 0.0
     assert noeval_cfg.eval_steps == 0
     assert noeval_cfg.accelerator.mixed_precision == "no"
+
+    # High-res ACT backbone + image augmentation CLI parse dry-run.
+    act_hr_cmd = build_train_cmd(
+        policy_type="act",
+        dataset_repo_id="local/b601_pick_corner_bracket",
+        dataset_root=dummy_dataset_dir,
+        output_dir=tmp_path / "act_hr_out",
+        job_name="act_hr_dry_run",
+        batch_size=16,
+        steps=40000,
+        save_freq=10000,
+        eval_split=0.1,
+        eval_steps=2000,
+        act_chunk_size=40,
+        mixed_precision="bf16",
+        num_workers=4,
+        device="cpu",
+        enable_image_augment=True,
+        act_high_res_backbone=True,
+    )
+    act_hr_cfg = _parse(act_hr_cmd)
+    assert act_hr_cfg.dataset.image_transforms.enable is True
+    assert act_hr_cfg.policy.vision_backbone == "resnet50"
+    assert act_hr_cfg.policy.pretrained_backbone_weights == "ResNet50_Weights.IMAGENET1K_V2"
+    assert act_hr_cfg.policy.replace_final_stride_with_dilation == 1
+
+    # Verify save_pretrained() -> resume=True round-trip preserves image_transforms and backbone.
+    act_hr_ckpt_pretrained = tmp_path / "act_hr_resume_src" / "checkpoints" / "010000" / "pretrained_model"
+    act_hr_ckpt_pretrained.mkdir(parents=True)
+    act_hr_cfg.save_pretrained(act_hr_ckpt_pretrained)
+    act_hr_resume_cmd = build_train_cmd(
+        policy_type="act",
+        dataset_repo_id="local/b601_pick_corner_bracket",
+        dataset_root=dummy_dataset_dir,
+        output_dir=tmp_path / "act_hr_resume_out",
+        job_name="act_hr_dry_run",
+        batch_size=16,
+        steps=50000,
+        save_freq=10000,
+        resume=True,
+        resume_config_path=act_hr_ckpt_pretrained / "train_config.json",
+    )
+    act_hr_resumed_cfg = _parse(act_hr_resume_cmd)
+    assert act_hr_resumed_cfg.resume is True
+    assert act_hr_resumed_cfg.dataset.image_transforms.enable is True
+    assert act_hr_resumed_cfg.policy.vision_backbone == "resnet50"
+    assert act_hr_resumed_cfg.policy.pretrained_backbone_weights == "ResNet50_Weights.IMAGENET1K_V2"
+    assert act_hr_resumed_cfg.policy.replace_final_stride_with_dilation == 1
+
+    # Confirm ACTPolicy builds and runs a forward pass with ResNet50 + dilation=1.
+    import torch
+    from lerobot.configs.types import FeatureType, PolicyFeature
+    from lerobot.policies.act.configuration_act import ACTConfig
+    from lerobot.policies.act.modeling_act import ACTPolicy
+
+    tiny_cfg = ACTConfig(
+        vision_backbone="resnet50",
+        pretrained_backbone_weights=None,
+        replace_final_stride_with_dilation=1,
+        dim_model=64,
+        n_heads=4,
+        dim_feedforward=128,
+        n_encoder_layers=1,
+        n_decoder_layers=1,
+        n_vae_encoder_layers=1,
+        chunk_size=4,
+        n_action_steps=4,
+        device="cpu",
+        input_features={
+            "observation.state": PolicyFeature(type=FeatureType.STATE, shape=(6,)),
+            "observation.images.cam_ext": PolicyFeature(type=FeatureType.VISUAL, shape=(3, 128, 128)),
+        },
+        output_features={
+            "action": PolicyFeature(type=FeatureType.ACTION, shape=(6,)),
+        },
+    )
+    tiny_policy = ACTPolicy(tiny_cfg)
+    tiny_policy.eval()
+    with torch.no_grad():
+        dummy_img = torch.zeros(1, 3, 128, 128)
+        fmap = tiny_policy.model.backbone(dummy_img)["feature_map"]
+        assert tuple(fmap.shape) == (1, 2048, 8, 8)
+        actions = tiny_policy.predict_action_chunk(
+            {
+                "observation.state": torch.zeros(1, 6),
+                "observation.images.cam_ext": dummy_img,
+            }
+        )
+        assert tuple(actions.shape) == (1, 4, 6)

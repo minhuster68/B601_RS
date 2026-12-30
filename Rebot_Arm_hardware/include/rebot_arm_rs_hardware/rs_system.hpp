@@ -50,6 +50,7 @@ private:
     std::optional<double> mit_hold_torque_limit;
     protocol::MitLimits mit_limits{};
     Clock::time_point position_at{}, velocity_at{}, status_at{}, clamp_warning_at{};
+    Clock::time_point torque_clamp_warning_at{};
     uint8_t mode{};
     bool owned{false}, position_clamped{false}, gravity_axis{false};
     double to_joint(double angle) const;
@@ -63,6 +64,7 @@ private:
   bool fresh() const;
   void wait_for_states();
   void verify(const Motor &, const can_frame &, uint16_t index, uint32_t expected);
+  double compute_gravity_feedforward(Motor & motor);
   void send_target(Motor &, double target);
   void stop_owned() noexcept;
   void close() noexcept;
@@ -81,7 +83,9 @@ private:
   bool read_only_{true}, calibrated_{false}, active_{false}, faulted_{false};
   bool mit_{false}, mit_tuning_{false};
   bool gravity_enabled_{false};
+  bool freedrive_{false};
   double gravity_scale_{0.25}, gravity_ramp_s_{2.0};
+  double freedrive_damping_scale_{0.3};
   bool first_write_{false};
   double feedback_timeout_{0.15}, startup_timeout_{2}, poll_period_{0.02};
   double max_control_period_{0.05};

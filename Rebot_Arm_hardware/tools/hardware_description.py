@@ -16,7 +16,9 @@ def _id(value, label):
     return int(value)
 
 
-def _build_description(description_share, config, read_only, mit_tuning=False, gravity_mode=None):
+def _build_description(description_share, config, read_only, mit_tuning=False,
+                       gravity_mode=None, gravity_scale=None, gravity_ramp_s=None,
+                       freedrive_damping_scale=None):
     loader = runpy.run_path(str(description_share / "launch" / "display.launch.py"))
     root = ET.fromstring(loader["_robot_description"](description_share))
     ET.SubElement(root, "link", {"name": "world"})
@@ -32,7 +34,7 @@ def _build_description(description_share, config, read_only, mit_tuning=False, g
     if type(config.get("calibration_confirmed")) is not bool:
         raise ValueError("calibration_confirmed must be a YAML boolean")
     if not read_only and not config["calibration_confirmed"]:
-        raise ValueError("mode:=control requires calibration_confirmed: true in motors.yaml")
+        raise ValueError("mode:=control/freedrive requires calibration_confirmed: true in motors.yaml")
     interface = config.get("can_interface")
     if not isinstance(interface, str) or not interface or len(interface.encode()) >= 16:
         raise ValueError("Invalid can_interface in motors.yaml")
@@ -56,24 +58,53 @@ def _build_description(description_share, config, read_only, mit_tuning=False, g
     if mit_tuning and (read_only or control_mode != "mit"):
         raise ValueError("Gain tuning requires control_mode: mit and command interfaces")
     parameter(hardware, "control_mode", control_mode)
+    if config.get("gravity_mode") == "freedrive":
+        raise ValueError("gravity_mode: freedrive cannot be configured in motors.yaml; use mode:=freedrive")
     if gravity_mode is None or gravity_mode == "config":
         gravity_mode = config.get("gravity_mode", "off")
     # A read-only launch can always display the estimate.
     if read_only and gravity_mode == "on":
         gravity_mode = "preview"
-    if gravity_mode not in ("off", "preview", "on"):
-        raise ValueError("gravity_mode must be off, preview or on")
+    if gravity_mode not in ("off", "preview", "on", "freedrive"):
+        raise ValueError("gravity_mode must be off, preview, on or freedrive")
+    if gravity_mode == "freedrive":
+        if read_only:
+            raise ValueError("gravity_mode: freedrive is incompatible with read_only mode")
+        if mit_tuning:
+            raise ValueError("gravity_mode: freedrive cannot be combined with mit_tuning")
+        if control_mode != "mit":
+            raise ValueError("gravity_mode: freedrive requires MIT control")
     if gravity_mode == "on" and control_mode != "mit":
         raise ValueError("gravity_mode: on requires MIT control")
     if gravity_mode != "off":
         parameter(hardware, "gravity_mode", gravity_mode)
-    if gravity_mode == "on":
-        scale = _number(config.get("gravity_scale", 0.25), "gravity_scale")
-        ramp = _number(config.get("gravity_ramp_s", 2.0), "gravity_ramp_s")
-        if not 0 < scale <= 1 or ramp <= 0:
-            raise ValueError("gravity_scale must be in (0,1] and gravity_ramp_s must be positive")
+    if gravity_scale is not None:
+        scale_override = _number(gravity_scale, "gravity_scale")
+        if not 0 < scale_override <= 1:
+            raise ValueError("gravity_scale must be in (0,1]")
+    if gravity_ramp_s is not None:
+        ramp_override = _number(gravity_ramp_s, "gravity_ramp_s")
+        if ramp_override < 0.5:
+            raise ValueError("gravity_ramp_s must be >= 0.5")
+    if gravity_mode in ("on", "freedrive"):
+        scale_value = config.get("gravity_scale", 0.25) if gravity_scale is None else gravity_scale
+        ramp_value = config.get("gravity_ramp_s", 2.0) if gravity_ramp_s is None else gravity_ramp_s
+        scale = _number(scale_value, "gravity_scale")
+        ramp = _number(ramp_value, "gravity_ramp_s")
+        if not 0 < scale <= 1 or ramp < 0.5:
+            raise ValueError("gravity_scale must be in (0,1] and gravity_ramp_s must be >= 0.5")
         parameter(hardware, "gravity_scale", scale)
         parameter(hardware, "gravity_ramp_s", ramp)
+    if freedrive_damping_scale is not None:
+        damping = _number(freedrive_damping_scale, "freedrive_damping_scale")
+        if not 0.05 <= damping <= 1:
+            raise ValueError("freedrive_damping_scale must be in [0.05,1]")
+    if gravity_mode == "freedrive":
+        damping_value = 0.3 if freedrive_damping_scale is None else freedrive_damping_scale
+        damping = _number(damping_value, "freedrive_damping_scale")
+        if not 0.05 <= damping <= 1:
+            raise ValueError("freedrive_damping_scale must be in [0.05,1]")
+        parameter(hardware, "freedrive_damping_scale", damping)
     if mit_tuning:
         parameter(hardware, "mit_tuning", True)
     for key in ("feedback_timeout_s", "startup_timeout_s", "poll_rate_hz", "max_control_period_s", "watchdog_ms"):
@@ -129,9 +160,10 @@ def _build_description(description_share, config, read_only, mit_tuning=False, g
                     if "mit_motor_damping" in motor:
                         key = "mit_motor_damping"
                         parameter(joint, key, _number(motor[key], f"{name}.{key}"))
-            command = ET.SubElement(joint, "command_interface", {"name": "position"})
-            parameter(command, "min", lower)
-            parameter(command, "max", upper)
+            if gravity_mode != "freedrive":
+                command = ET.SubElement(joint, "command_interface", {"name": "position"})
+                parameter(command, "min", lower)
+                parameter(command, "max", upper)
         ET.SubElement(joint, "state_interface", {"name": "position"})
         ET.SubElement(joint, "state_interface", {"name": "velocity"})
         if gravity_mode != "off" and source.get("type") == "revolute":

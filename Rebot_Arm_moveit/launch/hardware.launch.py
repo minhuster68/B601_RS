@@ -13,10 +13,26 @@ from launch_ros.actions import Node
 import yaml
 
 
-def _build_description(description_share, moveit_share, config, read_only, gravity_mode=None):
+def _optional_float(text, name):
+    if text == "config":
+        return None
+    try:
+        value = float(text)
+    except ValueError as error:
+        raise ValueError(f"{name} must be a finite number or 'config'") from error
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number or 'config'")
+    return value
+
+
+def _build_description(description_share, moveit_share, config, read_only, gravity_mode=None,
+                       gravity_scale=None, gravity_ramp_s=None, freedrive_damping_scale=None):
     hardware_share = Path(get_package_share_directory("rebot_arm_rs_hardware"))
     builder = runpy.run_path(str(hardware_share / "tools" / "hardware_description.py"))
-    return builder["_build_description"](description_share, config, read_only, gravity_mode=gravity_mode)
+    return builder["_build_description"](
+        description_share, config, read_only, gravity_mode=gravity_mode,
+        gravity_scale=gravity_scale, gravity_ramp_s=gravity_ramp_s,
+        freedrive_damping_scale=freedrive_damping_scale)
 
 
 def _setup(context):
@@ -24,18 +40,48 @@ def _setup(context):
     moveit_share = Path(get_package_share_directory("rebot_arm_moveit"))
     config_path = Path(LaunchConfiguration("motors_file").perform(context)).expanduser()
     config = yaml.safe_load(config_path.read_text())
-    read_only = LaunchConfiguration("mode").perform(context) == "monitor"
+    mode = LaunchConfiguration("mode").perform(context)
+    read_only = mode == "monitor"
+    freedrive = mode == "freedrive"
     use_moveit = LaunchConfiguration("moveit").perform(context) == "true"
     use_rviz = LaunchConfiguration("rviz").perform(context) == "true"
     # Validation completes before any ROS nodes or CAN sockets are started.
+    if config.get("gravity_mode") == "freedrive":
+        raise ValueError("gravity_mode: freedrive cannot be configured in motors.yaml; use mode:=freedrive")
     gravity_mode = LaunchConfiguration("gravity_mode").perform(context)
+    if freedrive:
+        if gravity_mode not in ("config", "freedrive"):
+            raise ValueError("mode:=freedrive requires gravity_mode to be 'config' or 'freedrive'")
+        gravity_mode = "freedrive"
+    elif gravity_mode == "freedrive":
+        raise ValueError("gravity_mode:=freedrive requires mode:=freedrive")
+    gravity_scale = _optional_float(LaunchConfiguration("gravity_scale").perform(context), "gravity_scale")
+    gravity_ramp_s = _optional_float(LaunchConfiguration("gravity_ramp_s").perform(context), "gravity_ramp_s")
+    damping_text = LaunchConfiguration("freedrive_damping_scale").perform(context)
+    freedrive_damping_scale = _optional_float(damping_text, "freedrive_damping_scale")
     description = {"robot_description": _build_description(
-        description_share, moveit_share, config, read_only, gravity_mode)}
+        description_share, moveit_share, config, read_only,
+        gravity_mode=gravity_mode, gravity_scale=gravity_scale,
+        gravity_ramp_s=gravity_ramp_s, freedrive_damping_scale=freedrive_damping_scale)}
     controllers = ["joint_state_broadcaster"]
-    if not read_only:
+    if not read_only and not freedrive:
         controllers.extend(["arm_controller", "gripper_controller"])
-    status = "READ-ONLY monitoring" if read_only else f"{config.get('control_mode', 'csp').upper()} CONTROL"
-    actions = [
+    actions = []
+    if freedrive and use_moveit:
+        actions.append(LogInfo(msg="MoveIt is disabled in mode:=freedrive"))
+        use_moveit = False
+    if read_only:
+        status = "READ-ONLY monitoring"
+    elif freedrive:
+        eff_scale = config.get("gravity_scale", 0.25) if gravity_scale is None else gravity_scale
+        eff_ramp = config.get("gravity_ramp_s", 2.0) if gravity_ramp_s is None else gravity_ramp_s
+        eff_damp = 0.3 if freedrive_damping_scale is None else freedrive_damping_scale
+        status = (f"MIT FREEDRIVE (gravity_scale={eff_scale}, gravity_ramp_s={eff_ramp}, "
+                  f"freedrive_damping_scale={eff_damp}; "
+                  f"gripper torque disabled/read-only (must stay powered on CAN))")
+    else:
+        status = f"{config.get('control_mode', 'csp').upper()} CONTROL"
+    actions.extend([
         LogInfo(msg=f"SocketCAN {config['can_interface']}: {status}"),
         Node(package="robot_state_publisher", executable="robot_state_publisher", parameters=[description]),
         Node(package="controller_manager", executable="ros2_control_node", output="screen",
@@ -43,7 +89,7 @@ def _setup(context):
              remappings=[("~/robot_description", "/robot_description")]),
         Node(package="controller_manager", executable="spawner", output="screen",
              arguments=controllers + ["--controller-manager", "/controller_manager", "--controller-manager-timeout", "60"]),
-    ]
+    ])
     parameters = [description, {"use_sim_time": False}]
     if use_moveit:
         def load(name):
@@ -84,10 +130,17 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("motors_file", default_value=str(share / "config" / "motors.yaml"),
                               description="YAML with actual motor IDs, calibration and limits."),
-        DeclareLaunchArgument("mode", default_value="monitor", choices=["monitor", "control"],
-                              description="Read-only encoder monitoring or calibrated motor control."),
-        DeclareLaunchArgument("gravity_mode", default_value="config", choices=["config", "off", "preview", "on"],
+        DeclareLaunchArgument("mode", default_value="monitor", choices=["monitor", "control", "freedrive"],
+                              description="Read-only monitoring, calibrated motor control, or MIT freedrive."),
+        DeclareLaunchArgument("gravity_mode", default_value="config",
+                              choices=["config", "off", "preview", "on", "freedrive"],
                               description="Override URDF gravity compensation mode from motors.yaml."),
+        DeclareLaunchArgument("gravity_scale", default_value="config",
+                              description="Override gravity_scale from motors.yaml (0 < scale <= 1)."),
+        DeclareLaunchArgument("gravity_ramp_s", default_value="config",
+                              description="Override gravity_ramp_s from motors.yaml (>= 0.5 s)."),
+        DeclareLaunchArgument("freedrive_damping_scale", default_value="0.3",
+                              description="Fraction of mit_kd used for damping in mode:=freedrive (0.05 <= scale <= 1)."),
         DeclareLaunchArgument("moveit", default_value="true", choices=["true", "false"],
                               description="Run MoveIt; trajectory execution is disabled in monitor mode."),
         DeclareLaunchArgument("rviz", default_value="true", choices=["true", "false"],

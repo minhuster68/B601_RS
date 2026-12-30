@@ -761,3 +761,566 @@ TEST(SocketCan, PermanentIoErrorsAndShortFramesFailWithoutRetry)
   EXPECT_EQ(socket.attempts.size(), 2u);
   EXPECT_TRUE(socket.accepted.empty());
 }
+
+namespace
+{
+std::string freedrive_urdf()
+{
+  return R"xml(
+<robot name="freedrive_test">
+  <link name="base_link"/>
+  <link name="link1">
+    <inertial>
+      <origin xyz="0.5 0 0" rpy="0 0 0"/>
+      <mass value="1.0"/>
+      <inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/>
+    </inertial>
+  </link>
+  <link name="gripper_link">
+    <inertial>
+      <origin xyz="0.5 0 0" rpy="0 0 0"/>
+      <mass value="2.0"/>
+      <inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/>
+    </inertial>
+  </link>
+  <joint name="joint1" type="revolute">
+    <parent link="base_link"/>
+    <child link="link1"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.0" upper="2.0" effort="30.0" velocity="3.0"/>
+  </joint>
+  <joint name="gripper_joint1" type="prismatic">
+    <parent link="link1"/>
+    <child link="gripper_link"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <axis xyz="1 0 0"/>
+    <limit lower="0.0" upper="0.05" effort="10.0" velocity="0.1"/>
+  </joint>
+</robot>
+)xml";
+}
+
+hardware_interface::HardwareInfo freedrive_info(
+  double mit_torque_limit = 20.0, bool include_arm_joint = true)
+{
+  hardware_interface::HardwareInfo result;
+  result.name = "test_rs_system";
+  result.type = "system";
+  result.original_xml = freedrive_urdf();
+  result.hardware_parameters = {
+    {"can_interface", "not_a_real_can_interface"}, {"host_id", "253"},
+    {"read_only", "false"}, {"calibration_confirmed", "true"},
+    {"control_mode", "mit"}, {"gravity_mode", "freedrive"},
+    {"gravity_scale", "1.0"}, {"gravity_ramp_s", "2.0"},
+    {"freedrive_damping_scale", "0.3"},
+    {"feedback_timeout_s", "0.15"}, {"startup_timeout_s", "0.03"},
+    {"poll_rate_hz", "50"}, {"max_control_period_s", "0.05"}, {"watchdog_ms", "200"}};
+  if (include_arm_joint) {
+    hardware_interface::ComponentInfo joint1;
+    joint1.name = "joint1";
+    joint1.type = "joint";
+    joint1.parameters = {
+      {"motor_id", "1"}, {"direction", "1"}, {"motor_zero_rad", "0.0"},
+      {"joint_zero", "0.0"}, {"motor_radians_per_joint_unit", "1.0"},
+      {"position_min", "-2.0"}, {"position_max", "2.0"}, {"max_velocity", "3.0"},
+      {"max_tracking_error", "0.15"}, {"current_limit_a", "14.3"},
+      {"model", "RS06"}, {"mit_kp", "50.0"}, {"mit_kd", "3.0"},
+      {"mit_torque_limit_nm", std::to_string(mit_torque_limit)}};
+    joint1.state_interfaces = {
+      interface("position"), interface("velocity"),
+      interface("gravity_torque"), interface("gravity_feedforward")};
+    result.joints.push_back(joint1);
+  }
+  hardware_interface::ComponentInfo gripper;
+  gripper.name = "gripper_joint1";
+  gripper.type = "joint";
+  gripper.parameters = {
+    {"motor_id", "7"}, {"direction", "1"}, {"motor_zero_rad", "0.0"},
+    {"joint_zero", "0.0"}, {"motor_radians_per_joint_unit", "100.0"},
+    {"position_min", "0.0"}, {"position_max", "0.05"}, {"max_velocity", "0.1"},
+    {"max_tracking_error", "0.02"}, {"current_limit_a", "4.7"},
+    {"model", "RS00"}, {"mit_kp", "12.0"}, {"mit_kd", "0.05"},
+    {"mit_torque_limit_nm", "3.5"}, {"mit_hold_torque_limit_nm", "1.0"}};
+  gripper.state_interfaces = {interface("position"), interface("velocity")};
+  result.joints.push_back(gripper);
+  return result;
+}
+
+uint16_t u16_be(const uint8_t * data, std::size_t offset)
+{
+  return (uint16_t(data[offset]) << 8) | uint16_t(data[offset + 1]);
+}
+
+double find_state(
+  const std::vector<hardware_interface::StateInterface> & states,
+  const std::string & name)
+{
+  for (const auto & state : states) {
+    if (state.get_name() == name) {return state.get_value();}
+  }
+  ADD_FAILURE() << "Missing state interface: " << name;
+  return std::numeric_limits<double>::quiet_NaN();
+}
+
+uint8_t frame_motor_id(const can_frame & frame)
+{
+  return static_cast<uint8_t>(frame.can_id & 0xFF);
+}
+
+double decode_mit_torque(const can_frame & frame, float max_torque)
+{
+  const uint16_t torque_code = (frame.can_id >> 8) & 0xFFFFu;
+  return (double(torque_code) / 32767.0 - 1.0) * double(max_torque);
+}
+
+can_frame fault21(uint8_t motor, uint32_t fault, uint32_t warning = 0)
+{
+  can_frame frame{};
+  frame.can_id = CAN_EFF_FLAG | (21u << 24) | (uint32_t(motor) << 8) | 253;
+  frame.can_dlc = 8;
+  std::memcpy(frame.data, &fault, 4);
+  std::memcpy(frame.data + 4, &warning, 4);
+  return frame;
+}
+
+std::string two_arm_freedrive_urdf()
+{
+  return R"xml(
+<robot name="two_arm_freedrive_test">
+  <link name="base_link"/>
+  <link name="link1">
+    <inertial>
+      <origin xyz="0.5 0 0" rpy="0 0 0"/>
+      <mass value="1.0"/>
+      <inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/>
+    </inertial>
+  </link>
+  <link name="link2">
+    <inertial>
+      <origin xyz="0.5 0 0" rpy="0 0 0"/>
+      <mass value="2.0"/>
+      <inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/>
+    </inertial>
+  </link>
+  <joint name="joint1" type="revolute">
+    <parent link="base_link"/>
+    <child link="link1"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.0" upper="2.0" effort="30.0" velocity="3.0"/>
+  </joint>
+  <joint name="joint2" type="revolute">
+    <parent link="link1"/>
+    <child link="link2"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-2.0" upper="2.0" effort="30.0" velocity="3.0"/>
+  </joint>
+</robot>
+)xml";
+}
+}  // namespace
+
+TEST(Driver, FreedriveSendsPureGravityCompAndLeavesGripperReadOnly)
+{
+  TestSystem system;
+  system.fake->motors.clear();
+  system.fake->motors[1] = FakeMotor{0.0f, 0.0f, false, {}};
+  system.fake->motors[7] = FakeMotor{0.0f, 0.0f, false, {}};
+  ASSERT_EQ(system.on_init(freedrive_info(20.0)), Callback::SUCCESS);
+  EXPECT_TRUE(system.export_command_interfaces().empty());
+  const auto states = system.export_state_interfaces();
+  std::set<std::string> state_names;
+  for (const auto & state : states) {state_names.insert(state.get_name());}
+  EXPECT_EQ(state_names, (std::set<std::string>{
+      "joint1/position", "joint1/velocity",
+      "joint1/gravity_torque", "joint1/gravity_feedforward",
+      "gripper_joint1/position", "gripper_joint1/velocity"}));
+
+  ASSERT_EQ(system.on_configure(rclcpp_lifecycle::State{}), Callback::SUCCESS);
+  ASSERT_EQ(system.on_activate(rclcpp_lifecycle::State{}), Callback::SUCCESS);
+  EXPECT_TRUE(system.fake->motors.at(1).running);
+  EXPECT_FALSE(system.fake->motors.at(7).running);
+
+  // Verify initial MIT enable frame on ID 1 has kp=0, vel=0x7FFF, torque=0x7FFF, expected kd.
+  const auto & frames = system.fake->sent;
+  const auto first_mit = std::find_if(frames.begin(), frames.end(), [](const can_frame & frame) {
+      return is_type(frame, 1);
+    });
+  ASSERT_NE(first_mit, frames.end());
+  EXPECT_EQ(frame_motor_id(*first_mit), 1u);
+  EXPECT_EQ(u16_be(first_mit->data, 2), 0x7FFFu);
+  EXPECT_EQ(u16_be(first_mit->data, 4), 0u);
+  const auto expected_kd = static_cast<uint16_t>((float(0.3 * 3.0) / 100.0f) * 65535.0f);
+  EXPECT_EQ(u16_be(first_mit->data, 6), expected_kd);
+  EXPECT_EQ((first_mit->can_id >> 8) & 0xFFFFu, 0x7FFFu);
+
+  // Exact physical sign: 3.0 kg at +0.5 m X around +Y axis with -Z gravity -> tau_y = -14.715 N m.
+  const auto period = rclcpp::Duration::from_seconds(0.02);
+  ASSERT_EQ(system.write(rclcpp::Time{}, period), Return::OK);
+  const double initial_gravity = find_state(states, "joint1/gravity_torque");
+  ASSERT_NEAR(initial_gravity, -14.715, 0.01);
+  system.offset += std::chrono::milliseconds(1000);
+  system.fake->queue.clear();
+  system.fake->queue.push_back(reply(1, p::kPosition, bits(0.0f)));
+  system.fake->queue.push_back(reply(1, p::kVelocity, bits(0.0f)));
+  system.fake->queue.push_back(reply(7, p::kPosition, bits(0.0f)));
+  system.fake->queue.push_back(reply(7, p::kVelocity, bits(0.0f)));
+  ASSERT_EQ(system.read(rclcpp::Time{}, period), Return::OK);
+  ASSERT_EQ(system.write(rclcpp::Time{}, period), Return::OK);
+  EXPECT_NEAR(find_state(states, "joint1/gravity_feedforward"), 0.5 * initial_gravity, 0.25);
+  EXPECT_NEAR(decode_mit_torque(frames.back(), 36.0f), 0.5 * initial_gravity, 0.25);
+
+  // Past ramp, move joint1 well beyond max_tracking_error (0.15) -> must NOT fault and updates t_ff.
+  system.offset += std::chrono::milliseconds(1500);
+  system.fake->motors.at(1).position = 0.5f;
+  system.fake->queue.clear();
+  system.fake->queue.push_back(reply(1, p::kPosition, bits(0.5f)));
+  system.fake->queue.push_back(reply(1, p::kVelocity, bits(0.0f)));
+  system.fake->queue.push_back(reply(7, p::kPosition, bits(0.0f)));
+  system.fake->queue.push_back(reply(7, p::kVelocity, bits(0.0f)));
+  ASSERT_EQ(system.read(rclcpp::Time{}, period), Return::OK);
+  ASSERT_EQ(system.write(rclcpp::Time{}, period), Return::OK);
+  const double moved_gravity = find_state(states, "joint1/gravity_torque");
+  EXPECT_NEAR(moved_gravity, -14.715 * std::cos(0.5), 0.01);
+  EXPECT_GT(moved_gravity, initial_gravity + 1.0);  // Less negative at q1 = 0.5 rad.
+  EXPECT_NEAR(find_state(states, "joint1/gravity_feedforward"), moved_gravity, 1e-6);
+  EXPECT_TRUE(is_type(frames.back(), 1));
+  EXPECT_EQ(frame_motor_id(frames.back()), 1u);
+  EXPECT_EQ(u16_be(frames.back().data, 4), 0u);
+  EXPECT_NEAR(decode_mit_torque(frames.back(), 36.0f), moved_gravity, 36.0 / 32767.0 + 1e-4);
+  const uint16_t pos_code = u16_be(frames.back().data, 0);
+  const double sent_pos = (double(pos_code) / 32767.0 - 1.0) * p::MitLimits::position;
+  EXPECT_NEAR(sent_pos, 0.5, 0.002);
+
+  // Moving gripper_joint1 to 0.05 m moves 2.0 kg outward by 0.05 m -> more negative torque.
+  system.offset += std::chrono::milliseconds(20);
+  system.fake->motors.at(7).position = 5.0f;  // 0.05 m per finger.
+  system.fake->queue.clear();
+  system.fake->queue.push_back(reply(1, p::kPosition, bits(0.5f)));
+  system.fake->queue.push_back(reply(1, p::kVelocity, bits(0.0f)));
+  system.fake->queue.push_back(reply(7, p::kPosition, bits(5.0f)));
+  system.fake->queue.push_back(reply(7, p::kVelocity, bits(0.0f)));
+  ASSERT_EQ(system.read(rclcpp::Time{}, period), Return::OK);
+  ASSERT_EQ(system.write(rclcpp::Time{}, period), Return::OK);
+  const double gripper_moved_gravity = find_state(states, "joint1/gravity_torque");
+  EXPECT_NEAR(gripper_moved_gravity, -(1.0 * 0.5 + 2.0 * 0.55) * 9.81 * std::cos(0.5), 0.01);
+  EXPECT_LT(gripper_moved_gravity, moved_gravity - 0.5);
+  EXPECT_NEAR(find_state(states, "joint1/gravity_feedforward"), gripper_moved_gravity, 1e-6);
+  EXPECT_NEAR(decode_mit_torque(frames.back(), 36.0f), gripper_moved_gravity, 36.0 / 32767.0 + 1e-4);
+
+  // All frames sent to ID 7 must be type 17 (read-only).
+  for (const auto & frame : frames) {
+    if (frame_motor_id(frame) == 7u) {
+      EXPECT_TRUE(is_type(frame, 17));
+    }
+  }
+
+  // Deactivate stops only ID 1 and zeroes gravity_feedforward.
+  const std::size_t before_stop = frames.size();
+  ASSERT_EQ(system.on_deactivate(rclcpp_lifecycle::State{}), Callback::SUCCESS);
+  EXPECT_DOUBLE_EQ(find_state(states, "joint1/gravity_feedforward"), 0.0);
+  bool stopped_id1 = false;
+  for (std::size_t i = before_stop; i < frames.size(); ++i) {
+    if (is_type(frames[i], 4)) {
+      EXPECT_EQ(frame_motor_id(frames[i]), 1u);
+      stopped_id1 = true;
+    }
+  }
+  EXPECT_TRUE(stopped_id1);
+
+  // Saturated clamp case: mit_torque_limit_nm = 5.0 -> budget = -4.0 N m, plus 5 s warning throttle.
+  TestSystem clamped;
+  clamped.fake->motors.clear();
+  clamped.fake->motors[1] = FakeMotor{0.0f, 0.0f, false, {}};
+  clamped.fake->motors[7] = FakeMotor{0.0f, 0.0f, false, {}};
+  ASSERT_EQ(clamped.on_init(freedrive_info(5.0)), Callback::SUCCESS);
+  ASSERT_EQ(clamped.on_configure(rclcpp_lifecycle::State{}), Callback::SUCCESS);
+  ASSERT_EQ(clamped.on_activate(rclcpp_lifecycle::State{}), Callback::SUCCESS);
+  ASSERT_EQ(clamped.write(rclcpp::Time{}, period), Return::OK);
+  const auto clamped_states = clamped.export_state_interfaces();
+  const auto count_warnings = [](const std::string & text) {
+      std::size_t count = 0;
+      std::size_t pos = 0;
+      while ((pos = text.find("clamped to 4.000 N m budget", pos)) != std::string::npos) {
+        ++count;
+        pos += 1;
+      }
+      return count;
+    };
+  testing::internal::CaptureStderr();
+  for (int i = 0; i < 3; ++i) {
+    clamped.offset += (i == 0) ? std::chrono::milliseconds(2500) : std::chrono::milliseconds(20);
+    clamped.fake->queue.clear();
+    clamped.fake->queue.push_back(reply(1, p::kPosition, bits(0.0f)));
+    clamped.fake->queue.push_back(reply(1, p::kVelocity, bits(0.0f)));
+    clamped.fake->queue.push_back(reply(7, p::kPosition, bits(0.0f)));
+    clamped.fake->queue.push_back(reply(7, p::kVelocity, bits(0.0f)));
+    ASSERT_EQ(clamped.read(rclcpp::Time{}, period), Return::OK);
+    ASSERT_EQ(clamped.write(rclcpp::Time{}, period), Return::OK);
+  }
+  const auto first_warnings = testing::internal::GetCapturedStderr();
+  EXPECT_EQ(count_warnings(first_warnings), 1u);
+  EXPECT_DOUBLE_EQ(find_state(clamped_states, "joint1/gravity_feedforward"), -4.0);
+  EXPECT_NEAR(decode_mit_torque(clamped.fake->sent.back(), 36.0f), -4.0, 36.0 / 32767.0 + 1e-4);
+
+  // After > 5 s, a second warning should be logged.
+  testing::internal::CaptureStderr();
+  clamped.offset += std::chrono::milliseconds(5100);
+  clamped.fake->queue.clear();
+  clamped.fake->queue.push_back(reply(1, p::kPosition, bits(0.0f)));
+  clamped.fake->queue.push_back(reply(1, p::kVelocity, bits(0.0f)));
+  clamped.fake->queue.push_back(reply(7, p::kPosition, bits(0.0f)));
+  clamped.fake->queue.push_back(reply(7, p::kVelocity, bits(0.0f)));
+  ASSERT_EQ(clamped.read(rclcpp::Time{}, period), Return::OK);
+  ASSERT_EQ(clamped.write(rclcpp::Time{}, period), Return::OK);
+  const auto second_warnings = testing::internal::GetCapturedStderr();
+  EXPECT_EQ(count_warnings(second_warnings), 1u);
+}
+
+TEST(Driver, FreedriveHandlesDirectionScaleAndMultiMotorKeepalive)
+{
+  TestSystem system;
+  system.fake->motors.clear();
+  system.fake->motors[1] = FakeMotor{0.0f, 0.0f, false, {}};
+  system.fake->motors[2] = FakeMotor{0.0f, 0.0f, false, {}};
+  hardware_interface::HardwareInfo cfg;
+  cfg.name = "two_arm_rs_system";
+  cfg.type = "system";
+  cfg.original_xml = two_arm_freedrive_urdf();
+  cfg.hardware_parameters = {
+    {"can_interface", "not_a_real_can_interface"}, {"host_id", "253"},
+    {"read_only", "false"}, {"calibration_confirmed", "true"},
+    {"control_mode", "mit"}, {"gravity_mode", "freedrive"},
+    {"gravity_scale", "1.0"}, {"gravity_ramp_s", "0.5"},
+    {"freedrive_damping_scale", "0.3"},
+    {"feedback_timeout_s", "0.15"}, {"startup_timeout_s", "0.08"},
+    {"poll_rate_hz", "50"}, {"max_control_period_s", "0.05"}, {"watchdog_ms", "200"}};
+  hardware_interface::ComponentInfo j1;
+  j1.name = "joint1";
+  j1.type = "joint";
+  j1.parameters = {
+    {"motor_id", "1"}, {"direction", "-1"}, {"motor_zero_rad", "0.0"},
+    {"joint_zero", "0.0"}, {"motor_radians_per_joint_unit", "1.0"},
+    {"position_min", "-2.0"}, {"position_max", "2.0"}, {"max_velocity", "3.0"},
+    {"max_tracking_error", "0.15"}, {"current_limit_a", "14.3"},
+    {"model", "RS06"}, {"mit_kp", "50.0"}, {"mit_kd", "3.0"},
+    {"mit_torque_limit_nm", "25.0"}};
+  j1.state_interfaces = {
+    interface("position"), interface("velocity"),
+    interface("gravity_torque"), interface("gravity_feedforward")};
+  hardware_interface::ComponentInfo j2;
+  j2.name = "joint2";
+  j2.type = "joint";
+  j2.parameters = {
+    {"motor_id", "2"}, {"direction", "1"}, {"motor_zero_rad", "0.0"},
+    {"joint_zero", "0.0"}, {"motor_radians_per_joint_unit", "2.0"},
+    {"position_min", "-2.0"}, {"position_max", "2.0"}, {"max_velocity", "3.0"},
+    {"max_tracking_error", "0.15"}, {"current_limit_a", "14.3"},
+    {"model", "RS06"}, {"mit_kp", "50.0"}, {"mit_kd", "3.0"},
+    {"mit_torque_limit_nm", "25.0"}};
+  j2.state_interfaces = {
+    interface("position"), interface("velocity"),
+    interface("gravity_torque"), interface("gravity_feedforward")};
+  cfg.joints = {j1, j2};
+
+  ASSERT_EQ(system.on_init(cfg), Callback::SUCCESS);
+  ASSERT_EQ(system.on_configure(rclcpp_lifecycle::State{}), Callback::SUCCESS);
+  // Force ID 2 enable to time out so ID 1 receives keepalive MIT frames during on_activate().
+  system.fake->ignore_enable = 2;
+  EXPECT_EQ(system.on_activate(rclcpp_lifecycle::State{}), Callback::ERROR);
+  std::size_t id1_mit_frames = 0;
+  for (const auto & frame : system.fake->sent) {
+    if (is_type(frame, 1) && frame_motor_id(frame) == 1u) {
+      ++id1_mit_frames;
+      EXPECT_EQ(u16_be(frame.data, 4), 0u);
+      EXPECT_EQ((frame.can_id >> 8) & 0xFFFFu, 0x7FFFu);
+    }
+  }
+  EXPECT_GE(id1_mit_frames, 2u);  // Initial enable frame + at least one keepalive frame.
+
+  // Re-configure and activate cleanly to verify direction=-1 and scale=2.0 feedforward math.
+  system.fake->ignore_enable.reset();
+  system.fake->sent.clear();
+  ASSERT_EQ(system.on_configure(rclcpp_lifecycle::State{}), Callback::SUCCESS);
+  ASSERT_EQ(system.on_activate(rclcpp_lifecycle::State{}), Callback::SUCCESS);
+  const auto period = rclcpp::Duration::from_seconds(0.02);
+  ASSERT_EQ(system.write(rclcpp::Time{}, period), Return::OK);
+  system.offset += std::chrono::milliseconds(600);
+  system.fake->queue.clear();
+  system.fake->queue.push_back(reply(1, p::kPosition, bits(0.0f)));
+  system.fake->queue.push_back(reply(1, p::kVelocity, bits(0.0f)));
+  system.fake->queue.push_back(reply(2, p::kPosition, bits(0.0f)));
+  system.fake->queue.push_back(reply(2, p::kVelocity, bits(0.0f)));
+  system.fake->sent.clear();
+  ASSERT_EQ(system.read(rclcpp::Time{}, period), Return::OK);
+  ASSERT_EQ(system.write(rclcpp::Time{}, period), Return::OK);
+  const auto states = system.export_state_interfaces();
+  const double g1 = find_state(states, "joint1/gravity_torque");
+  const double g2 = find_state(states, "joint2/gravity_torque");
+  EXPECT_NEAR(g1, -14.715, 0.01);
+  EXPECT_NEAR(g2, -9.81, 0.01);
+  // Virtual work: t_motor = g * direction / scale.
+  EXPECT_NEAR(find_state(states, "joint1/gravity_feedforward"), -g1, 1e-6);  // +14.715
+  EXPECT_NEAR(find_state(states, "joint2/gravity_feedforward"), g2 / 2.0, 1e-6);  // -4.905
+  bool checked_id1 = false, checked_id2 = false;
+  for (const auto & frame : system.fake->sent) {
+    if (is_type(frame, 1) && frame_motor_id(frame) == 1u) {
+      EXPECT_NEAR(decode_mit_torque(frame, 36.0f), 14.715, 36.0 / 32767.0 + 1e-2);
+      checked_id1 = true;
+    } else if (is_type(frame, 1) && frame_motor_id(frame) == 2u) {
+      EXPECT_NEAR(decode_mit_torque(frame, 36.0f), -4.905, 36.0 / 32767.0 + 1e-2);
+      checked_id2 = true;
+    }
+  }
+  EXPECT_TRUE(checked_id1 && checked_id2);
+}
+
+TEST(Driver, FreedriveFaultsOnStatusFlagsRunawayVelocityAndGripperOvertravel)
+{
+  const auto period = rclcpp::Duration::from_seconds(0.02);
+  const auto run_fault_case = [&](auto inject_fault, bool expect_id7_read_only = false) {
+      TestSystem system;
+      system.fake->motors.clear();
+      system.fake->motors[1] = FakeMotor{0.0f, 0.0f, false, {}};
+      system.fake->motors[7] = FakeMotor{0.0f, 0.0f, false, {}};
+      ASSERT_EQ(system.on_init(freedrive_info(20.0)), Callback::SUCCESS);
+      ASSERT_EQ(system.on_configure(rclcpp_lifecycle::State{}), Callback::SUCCESS);
+      ASSERT_EQ(system.on_activate(rclcpp_lifecycle::State{}), Callback::SUCCESS);
+      system.fake->sent.clear();
+      system.fake->queue.clear();
+      inject_fault(system);
+      EXPECT_EQ(system.read(rclcpp::Time{}, period), Return::ERROR);
+      bool stopped_id1 = false;
+      for (const auto & frame : system.fake->sent) {
+        if (is_type(frame, 4)) {
+          EXPECT_EQ(frame_motor_id(frame), 1u);
+          stopped_id1 = true;
+        }
+        EXPECT_FALSE(is_type(frame, 3));
+        if (expect_id7_read_only && frame_motor_id(frame) == 7u) {
+          EXPECT_TRUE(is_type(frame, 17));
+        }
+      }
+      EXPECT_TRUE(stopped_id1);
+      EXPECT_FALSE(system.fake->motors.at(1).running);
+      const std::size_t after_fault = system.fake->sent.size();
+      EXPECT_EQ(system.write(rclcpp::Time{}, period), Return::ERROR);
+      EXPECT_EQ(system.fake->sent.size(), after_fault);
+    };
+
+  // Type 2 fault bits (0xA0).
+  run_fault_case([](TestSystem & s) {s.fake->queue.push_back(status(1, 0xA0));});
+  // Type 2 mode != Run (0x00).
+  run_fault_case([](TestSystem & s) {s.fake->queue.push_back(status(1, 0x00));});
+  // Type 21 fault frame.
+  run_fault_case([](TestSystem & s) {s.fake->queue.push_back(fault21(1, 1));});
+  // Runaway velocity (|vel| > max_velocity = 3.0 rad/s).
+  run_fault_case([](TestSystem & s) {
+      s.fake->queue.push_back(reply(1, p::kVelocity, bits(3.5f)));
+    });
+  // Gripper overtravel (> 0.05 m + 0.05 rad / 100 scale = 5.05 motor rad).
+  run_fault_case([](TestSystem & s) {
+      s.fake->queue.push_back(reply(7, p::kPosition, bits(5.06f)));
+    }, true);
+}
+
+TEST(Driver, FreedriveStillStopsOnOvertravelAndStaleFeedback)
+{
+  const auto period = rclcpp::Duration::from_seconds(0.02);
+  // Overtravel past tolerance.
+  {
+    TestSystem system;
+    system.fake->motors.clear();
+    system.fake->motors[1] = FakeMotor{0.0f, 0.0f, false, {}};
+    system.fake->motors[7] = FakeMotor{0.0f, 0.0f, false, {}};
+    ASSERT_EQ(system.on_init(freedrive_info(20.0)), Callback::SUCCESS);
+    ASSERT_EQ(system.on_configure(rclcpp_lifecycle::State{}), Callback::SUCCESS);
+    ASSERT_EQ(system.on_activate(rclcpp_lifecycle::State{}), Callback::SUCCESS);
+    system.fake->sent.clear();
+    system.fake->queue.clear();
+    system.fake->queue.push_back(reply(1, p::kPosition, bits(-2.051f)));
+    EXPECT_EQ(system.read(rclcpp::Time{}, period), Return::ERROR);
+    ASSERT_EQ(system.fake->sent.size(), 1u);
+    EXPECT_TRUE(is_type(system.fake->sent[0], 4));
+    EXPECT_EQ(frame_motor_id(system.fake->sent[0]), 1u);
+    EXPECT_FALSE(system.fake->motors.at(1).running);
+    EXPECT_EQ(system.write(rclcpp::Time{}, period), Return::ERROR);
+    EXPECT_EQ(system.fake->sent.size(), 1u);
+  }
+  // Stale velocity feedback.
+  {
+    TestSystem system;
+    system.fake->motors.clear();
+    system.fake->motors[1] = FakeMotor{0.0f, 0.0f, false, {}};
+    system.fake->motors[7] = FakeMotor{0.0f, 0.0f, false, {}};
+    ASSERT_EQ(system.on_init(freedrive_info(20.0)), Callback::SUCCESS);
+    ASSERT_EQ(system.on_configure(rclcpp_lifecycle::State{}), Callback::SUCCESS);
+    ASSERT_EQ(system.on_activate(rclcpp_lifecycle::State{}), Callback::SUCCESS);
+    system.fake->sent.clear();
+    system.fake->queue.clear();
+    system.fake->velocity_replies = false;
+    system.offset += std::chrono::milliseconds(180);
+    EXPECT_EQ(system.read(rclcpp::Time{}, period), Return::ERROR);
+    bool stopped_id1 = false;
+    for (const auto & frame : system.fake->sent) {
+      if (is_type(frame, 4)) {
+        EXPECT_EQ(frame_motor_id(frame), 1u);
+        stopped_id1 = true;
+      }
+      EXPECT_FALSE(is_type(frame, 3));
+    }
+    EXPECT_TRUE(stopped_id1);
+    EXPECT_FALSE(system.fake->motors.at(1).running);
+    const std::size_t after_fault = system.fake->sent.size();
+    EXPECT_EQ(system.write(rclcpp::Time{}, period), Return::ERROR);
+    EXPECT_EQ(system.fake->sent.size(), after_fault);
+  }
+}
+
+TEST(Driver, FreedriveRejectsInvalidParametersBeforeOpeningBus)
+{
+  const auto check_rejected = [](const hardware_interface::HardwareInfo & cfg) {
+      TestSystem system;
+      EXPECT_EQ(system.on_init(cfg), Callback::ERROR);
+      EXPECT_FALSE(system.fake->open);
+    };
+  {auto cfg = freedrive_info(); cfg.hardware_parameters["control_mode"] = "csp"; check_rejected(cfg);}
+  {auto cfg = freedrive_info(); cfg.hardware_parameters["read_only"] = "true"; check_rejected(cfg);}
+  {
+    auto cfg = freedrive_info();
+    cfg.hardware_parameters["mit_tuning"] = "true";
+    cfg.joints[0].state_interfaces.push_back(interface("mit_kp"));
+    cfg.joints[0].state_interfaces.push_back(interface("mit_kd"));
+    check_rejected(cfg);
+  }
+  for (const std::string bad : {"0", "1.1", "nan"}) {
+    auto cfg = freedrive_info();
+    cfg.hardware_parameters["gravity_scale"] = bad;
+    check_rejected(cfg);
+  }
+  for (const std::string bad : {"0", "0.49"}) {
+    auto cfg = freedrive_info();
+    cfg.hardware_parameters["gravity_ramp_s"] = bad;
+    check_rejected(cfg);
+  }
+  for (const std::string bad : {"0", "0.049", "-0.1", "1.1", "nan"}) {
+    auto cfg = freedrive_info();
+    cfg.hardware_parameters["freedrive_damping_scale"] = bad;
+    check_rejected(cfg);
+  }
+  {
+    // Quantized wire kd == 0 on RS06 (0.01 * 0.05 / 100 * 65535 = 0.327 -> 0).
+    auto cfg = freedrive_info();
+    cfg.hardware_parameters["freedrive_damping_scale"] = "0.05";
+    cfg.joints[0].parameters["mit_kd"] = "0.01";
+    check_rejected(cfg);
+  }
+  {
+    auto cfg = freedrive_info();
+    cfg.joints[0].command_interfaces.push_back(interface("position"));
+    check_rejected(cfg);
+  }
+  check_rejected(freedrive_info(20.0, false));
+}

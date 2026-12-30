@@ -10,6 +10,8 @@ can_interface: can0
 host_id: 253
 # Motor command mode on RobStride private CAN. Set csp to use the position register again.
 control_mode: mit
+gravity_scale: 0.25
+gravity_ramp_s: 2.0
 calibration_confirmed: true
 feedback_timeout_s: 0.15
 startup_timeout_s: 2.0
