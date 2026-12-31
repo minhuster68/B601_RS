@@ -142,6 +142,7 @@ def _make_recorder_stubs() -> dict[str, types.ModuleType]:
     std_srvs_pkg = types.ModuleType('std_srvs')
     std_srvs_srv = types.ModuleType('std_srvs.srv')
     std_srvs_srv.SetBool = object
+    std_srvs_srv.Trigger = object
 
     return {
         'rclpy': rclpy_pkg,
@@ -683,3 +684,160 @@ def test_recorder_qos_wiring_and_health_check_transitions(stubbed_recorder_mod, 
     start_out = capsys.readouterr().out
     assert '>>> BẮT ĐẦU GHI' in start_out
     assert '[CẢNH BÁO] Camera đang FPS thấp: cam_ext=4.0Hz(!)' in start_out
+
+
+@pytest.mark.parametrize(
+    ('line', 'expected'),
+    [
+        ('h', True),
+        ('H', True),
+        ('  home  ', True),
+        ('\tHOME\n', True),
+        ('h now', False),
+        ('home 1', False),
+        ('f', False),
+        ('', False),
+        ('help', False),
+    ],
+)
+def test_parse_home_command(recorder_mod, line, expected):
+    assert recorder_mod.parse_home_command(line) is expected
+
+
+def test_recorder_go_home_leader_and_quest(stubbed_recorder_mod, monkeypatch, capsys):
+    class _FakeTriggerReq:
+        pass
+
+    class _FakeTrigger:
+        Request = _FakeTriggerReq
+
+    class _FakeFuture:
+        def __init__(self, done=True, response=None, exc=None):
+            self._done = done
+            self._response = response
+            self._exc = exc
+
+        def done(self):
+            return self._done
+
+        def result(self):
+            if self._exc is not None:
+                raise self._exc
+            return self._response
+
+    class _FakeClient:
+        def __init__(self, ready=True, future=None):
+            self.ready = ready
+            self.future = future
+            self.removed = []
+
+        def wait_for_service(self, timeout_sec):
+            return self.ready
+
+        def call_async(self, req):
+            return self.future
+
+        def remove_pending_request(self, fut):
+            self.removed.append(fut)
+
+    monkeypatch.setattr(stubbed_recorder_mod, 'Trigger', _FakeTrigger)
+    monkeypatch.setattr(stubbed_recorder_mod.rclpy, 'ok', lambda: True, raising=False)
+
+    # Quest mode prints hint instead of calling a service.
+    q_args = stubbed_recorder_mod.build_parser().parse_args([
+        '--teleop', 'quest', '--cameras', 'cam_ext:/cam_ext/image',
+    ])
+    q_rec = stubbed_recorder_mod.EpisodeRecorder(q_args)
+    assert q_rec.home_client is None
+    q_rec.go_home()
+    assert 'nút A' in capsys.readouterr().out
+
+    # Leader mode: success
+    l_args = stubbed_recorder_mod.build_parser().parse_args([
+        '--teleop', 'leader', '--cameras', 'cam_ext:/cam_ext/image',
+    ])
+    l_rec = stubbed_recorder_mod.EpisodeRecorder(l_args)
+    l_rec.home_client = _FakeClient(
+        ready=True,
+        future=_FakeFuture(response=types.SimpleNamespace(success=True, message='started')),
+    )
+    l_rec.go_home()
+    assert '[Leader-Follower] HOME: started' in capsys.readouterr().out
+
+    # Leader mode: rejected / failure
+    l_rec.home_client = _FakeClient(
+        ready=True,
+        future=_FakeFuture(response=types.SimpleNamespace(success=False, message='busy')),
+    )
+    l_rec.go_home()
+    assert 'Chưa về home được: busy' in capsys.readouterr().out
+
+    # Leader mode: service unavailable
+    l_rec.home_client = _FakeClient(ready=False)
+    l_rec.go_home()
+    assert 'Chưa thấy service /leader_follower/go_home' in capsys.readouterr().out
+
+    # Leader mode: timeout removes pending request
+    fake_now = [10.0]
+
+    def _advancing_monotonic():
+        val = fake_now[0]
+        fake_now[0] += 1.1
+        return val
+
+    monkeypatch.setattr(stubbed_recorder_mod.time, 'monotonic', _advancing_monotonic)
+    monkeypatch.setattr(stubbed_recorder_mod.time, 'sleep', lambda _s: None)
+    pending = _FakeFuture(done=False)
+    client = _FakeClient(ready=True, future=pending)
+    l_rec.home_client = client
+    l_rec.go_home()
+    assert client.removed == [pending]
+    assert 'Quá thời gian chờ phản hồi từ /leader_follower/go_home.' in capsys.readouterr().out
+
+
+def test_recorder_main_blocks_home_while_recording(stubbed_recorder_mod, monkeypatch, capsys):
+    calls = []
+
+    class _FakeExecutor:
+        def add_node(self, _node):
+            pass
+
+        def spin(self):
+            pass
+
+        def shutdown(self):
+            pass
+
+    class _FakeNode:
+        def __init__(self, args):
+            self.output_dir = Path('/tmp/b601_test_unused')
+            self.recording = True
+
+        def print_status(self):
+            pass
+
+        def go_home(self):
+            calls.append('go_home')
+
+        def stop_recording(self):
+            self.recording = False
+
+        def destroy_node(self):
+            pass
+
+    monkeypatch.setattr(stubbed_recorder_mod.rclpy, 'init', lambda: None, raising=False)
+    monkeypatch.setattr(stubbed_recorder_mod.rclpy, 'ok', lambda: True, raising=False)
+    monkeypatch.setattr(stubbed_recorder_mod.rclpy, 'try_shutdown', lambda: None, raising=False)
+    monkeypatch.setattr(stubbed_recorder_mod, 'SingleThreadedExecutor', _FakeExecutor)
+    monkeypatch.setattr(stubbed_recorder_mod, 'EpisodeRecorder', _FakeNode)
+    monkeypatch.setattr(stubbed_recorder_mod, 'next_episode_index', lambda _d: 0)
+    monkeypatch.setattr(stubbed_recorder_mod.time, 'sleep', lambda _s: None)
+    monkeypatch.setattr(sys, 'argv', ['episode_recorder.py', '--teleop', 'leader'])
+
+    inputs = iter(['home', 'h', 'q'])
+    monkeypatch.setattr('builtins.input', lambda _prompt='': next(inputs))
+
+    assert stubbed_recorder_mod.main() == 0
+    out = capsys.readouterr().out
+    assert calls == []
+    assert out.count('dừng ghi trước khi dùng lệnh "home"') == 2

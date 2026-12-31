@@ -10,3 +10,9 @@ gripper_acceleration_m_s2: 0.3
 # Kept above node shaping so the controller does not cascade double braking lag.
 controller_acceleration_rad_s2: 15.0
 controller_gripper_acceleration_m_s2: 0.8
+# Dedicated gentle URDF-zero homing limits so open-loop home ramps stay well inside MIT tracking guard.
+# TeleopPolicy takes min() with teleop/URDF limits (and launch rejects home_*_acceleration > controller_*_acceleration).
+home_velocity_rad_s: 0.7
+home_acceleration_rad_s2: 1.0
+home_gripper_velocity_m_s: 0.06
+home_gripper_acceleration_m_s2: 0.15

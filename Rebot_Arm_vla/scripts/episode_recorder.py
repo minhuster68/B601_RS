@@ -20,7 +20,7 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rebot_arm_teleop_quest.msg import TeleopCommand
 from sensor_msgs.msg import Image, JointState
-from std_srvs.srv import SetBool
+from std_srvs.srv import SetBool, Trigger
 
 from episode_io import (
     JOINT_NAMES,
@@ -55,6 +55,7 @@ HELP_TEXT = (
     '  s                : Lưu episode vừa ghi\n'
     '  d                : Hủy episode vừa ghi\n'
     '  f (hoặc f on/off): Bật / Tắt bám leader-follower (--teleop leader; "f off" dùng được khi đang ghi)\n'
+    '  h (hoặc home)    : Đưa follower về home URDF zero / hủy khi chưa ghi (--teleop leader; khi đang ghi dùng "f off" để hủy)\n'
     '  c (hoặc status)  : Kiểm tra trạng thái & độ tươi các stream\n'
     '  bg               : Chụp ảnh nền (10 frame trung bình) cho cảm biến tactile\n'
     '  q                : Thoát'
@@ -109,6 +110,11 @@ def parse_follow_command(line: str) -> tuple[bool, bool | None]:
     if tokens in (['f', 'off'], ['follow', 'off'], ['f', '0'], ['follow', '0']):
         return (True, False)
     return (False, None)
+
+
+def parse_home_command(line: str) -> bool:
+    tokens = line.strip().lower().split()
+    return tokens in (['h'], ['home'])
 
 
 def compute_rolling_fps(
@@ -282,6 +288,11 @@ class EpisodeRecorder(Node):
         self.create_timer(HEALTH_CHECK_PERIOD_SEC, self._on_health_check)
         self.follow_client = (
             self.create_client(SetBool, '/leader_follower/enable_following')
+            if args.teleop == 'leader'
+            else None
+        )
+        self.home_client = (
+            self.create_client(Trigger, '/leader_follower/go_home')
             if args.teleop == 'leader'
             else None
         )
@@ -518,6 +529,34 @@ class EpisodeRecorder(Node):
             print(f'[Leader-Follower] {state}: {response.message}')
         else:
             print(f'[Leader-Follower] Chưa đổi được trạng thái bám: {response.message}')
+
+    def go_home(self):
+        if self.home_client is None:
+            print('Chế độ Quest về home bằng nút A trên tay cầm phải.')
+            return
+        if not self.home_client.wait_for_service(timeout_sec=1.0):
+            print('Chưa thấy service /leader_follower/go_home (hãy đợi teleop khởi động xong).')
+            return
+        future = self.home_client.call_async(Trigger.Request())
+        deadline = time.monotonic() + 2.0
+        while rclpy.ok() and not future.done() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if not future.done():
+            self.home_client.remove_pending_request(future)
+            print('Quá thời gian chờ phản hồi từ /leader_follower/go_home.')
+            return
+        try:
+            response = future.result()
+        except Exception as error:
+            print(f'Lỗi gọi service go_home: {error}')
+            return
+        if response is None:
+            print('Không nhận được phản hồi hợp lệ từ /leader_follower/go_home.')
+            return
+        if response.success:
+            print(f'[Leader-Follower] HOME: {response.message}')
+        else:
+            print(f'[Leader-Follower] Chưa về home được: {response.message}')
 
     def print_status(self):
         with self.lock:
@@ -783,6 +822,8 @@ def main() -> int:
                     is_follow_cmd, follow_target = parse_follow_command(line)
                     if is_follow_cmd and follow_target is False:
                         node.toggle_following(False)
+                    elif parse_home_command(line):
+                        print('Đang ghi — dừng ghi trước khi dùng lệnh "home" (hoặc gõ "f off" để ngắt bám / hủy về home).')
                     else:
                         print('Đang ghi — nhấn Enter để dừng (hoặc "f off" để ngắt bám).')
                 continue
@@ -795,6 +836,8 @@ def main() -> int:
                 node.capture_backgrounds()
             elif line in ('', 'r', 'start'):
                 node.start_recording()
+            elif parse_home_command(line):
+                node.go_home()
             else:
                 is_follow_cmd, follow_target = parse_follow_command(line)
                 if is_follow_cmd:

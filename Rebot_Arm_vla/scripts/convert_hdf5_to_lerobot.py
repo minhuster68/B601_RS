@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Convert B601-RS HDF5 episode recordings to LeRobot 0.7.1 MP4 dataset format.
 
-Pure-Python/NumPy helpers (``trim_hold_slice``, ``build_lerobot_features``,
-``scan_hdf5_episodes``) do not import ``lerobot`` so they can be unit-tested in
-ROS system Python. ``lerobot`` is imported lazily inside
-``convert_hdf5_to_lerobot``.
+Pure-Python/NumPy helpers (``trim_hold_slice``, ``trim_still_leading_slice``,
+``build_lerobot_features``, ``scan_hdf5_episodes``) do not import ``lerobot``
+so they can be unit-tested in ROS system Python. ``lerobot`` is imported lazily
+inside ``convert_hdf5_to_lerobot``.
 
 Future tactile streams under ``observations/tactile/<name>`` (listed in the
 ``tactile_names`` HDF5 attr) must follow the same RGB ``uint8`` ``(T, H, W, 3)``
@@ -126,6 +126,143 @@ def trim_hold_slice(
     start = max(0, first_active - keep_margin) if trim_leading else 0
     stop = min(total, last_active + 1 + keep_margin) if trim_trailing else total
     return slice(start, stop)
+
+
+def _validate_positive_real(name: str, value: Any) -> float:
+    """Validate that ``value`` is a finite positive non-bool real number."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating)
+    ):
+        raise ValueError(
+            f"{name} must be a finite positive real number, got {value!r}"
+        )
+    try:
+        val = float(value)
+    except OverflowError as exc:
+        raise ValueError(
+            f"{name} must be a finite positive real number, got {value!r}"
+        ) from exc
+    if not np.isfinite(val) or val <= 0:
+        raise ValueError(
+            f"{name} must be a finite positive real number, got {value!r}"
+        )
+    return val
+
+
+def _validate_nonneg_int(name: str, value: Any) -> int:
+    """Validate that ``value`` is a non-bool integer >= 0."""
+    if (
+        isinstance(value, (bool, np.bool_))
+        or not isinstance(value, (int, np.integer))
+        or value < 0
+    ):
+        raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+    return int(value)
+
+
+def trim_still_leading_slice(
+    qpos: np.ndarray,
+    action: np.ndarray,
+    base_slice: slice | None = None,
+    arm_eps: float = 0.015,
+    gripper_eps: float = 0.002,
+    keep_margin: int = 2,
+) -> slice:
+    """Return a contiguous ``slice(start, stop)`` trimming leading still frames.
+
+    Inside ``base_slice`` (defaulting to the full episode), compares ``qpos`` and
+    ``action`` against the starting pose ``q0 = qpos[start]``. When ``D == 7``,
+    indices ``:6`` are checked against ``arm_eps`` and index ``6`` (gripper) is
+    checked against ``gripper_eps``. For any other ``D >= 1``, all dimensions
+    are checked against ``arm_eps``. Up to ``keep_margin`` leading frames before
+    the first moved frame are preserved, never stepping earlier than
+    ``base_slice.start``.
+
+    Raises:
+        ValueError: On invalid shapes, invalid dtypes, thresholds, ``keep_margin``,
+            ``base_slice``, non-finite values in the slice, or if no motion exceeds
+            thresholds.
+    """
+    qpos_arr = np.asarray(qpos)
+    action_arr = np.asarray(action)
+    for name, arr in (("qpos", qpos_arr), ("action", action_arr)):
+        if not (
+            np.issubdtype(arr.dtype, np.floating)
+            or np.issubdtype(arr.dtype, np.integer)
+        ):
+            raise ValueError(
+                f"{name} must have a real numeric dtype (float or int), got {arr.dtype}"
+            )
+    if qpos_arr.ndim != 2 or action_arr.ndim != 2:
+        raise ValueError(
+            f"qpos and action must be 2D arrays, got qpos={qpos_arr.shape}, action={action_arr.shape}"
+        )
+    if qpos_arr.shape != action_arr.shape:
+        raise ValueError(
+            f"qpos shape {qpos_arr.shape} != action shape {action_arr.shape}"
+        )
+    total, dim = int(qpos_arr.shape[0]), int(qpos_arr.shape[1])
+    if total <= 0 or dim < 1:
+        raise ValueError(
+            f"qpos and action must have shape (T, D) with T > 0 and D >= 1, got {qpos_arr.shape}"
+        )
+
+    arm_eps_val = _validate_positive_real("arm_eps", arm_eps)
+    gripper_eps_val = _validate_positive_real("gripper_eps", gripper_eps)
+    margin = _validate_nonneg_int("keep_margin", keep_margin)
+
+    base = slice(0, total) if base_slice is None else base_slice
+    if not isinstance(base, slice):
+        raise ValueError(f"base_slice must be a slice or None, got {type(base).__name__}")
+    if base.step is not None and (
+        isinstance(base.step, (bool, np.bool_)) or base.step != 1
+    ):
+        raise ValueError(f"base_slice.step must be None or 1, got {base.step!r}")
+    if isinstance(base.start, (bool, np.bool_)) or isinstance(
+        base.stop, (bool, np.bool_)
+    ):
+        raise ValueError(
+            f"base_slice start/stop must not be bool, got start={base.start!r}, stop={base.stop!r}"
+        )
+    try:
+        start, stop, _step = base.indices(total)
+    except TypeError as exc:
+        raise ValueError(f"invalid base_slice bounds: {base!r}") from exc
+    if start >= stop:
+        raise ValueError(
+            f"base_slice resolves to an empty range: slice({start}, {stop}) for T={total}"
+        )
+
+    qpos_seg = qpos_arr[start:stop].astype(np.float64, copy=False)
+    action_seg = action_arr[start:stop].astype(np.float64, copy=False)
+    if not np.isfinite(qpos_seg).all():
+        raise ValueError("non-finite values in qpos slice")
+    if not np.isfinite(action_seg).all():
+        raise ValueError("non-finite values in action slice")
+
+    q0 = qpos_seg[0]
+    if dim == 7:
+        arm_moved = (
+            (np.max(np.abs(qpos_seg[:, :6] - q0[:6]), axis=1) > arm_eps_val)
+            | (np.max(np.abs(action_seg[:, :6] - q0[:6]), axis=1) > arm_eps_val)
+        )
+        grip_moved = (
+            (np.abs(qpos_seg[:, 6] - q0[6]) > gripper_eps_val)
+            | (np.abs(action_seg[:, 6] - q0[6]) > gripper_eps_val)
+        )
+        moved = arm_moved | grip_moved
+    else:
+        moved = (
+            (np.max(np.abs(qpos_seg - q0), axis=1) > arm_eps_val)
+            | (np.max(np.abs(action_seg - q0), axis=1) > arm_eps_val)
+        )
+
+    moved_indices = np.flatnonzero(moved)
+    if moved_indices.size == 0:
+        raise ValueError("Episode has no motion above still threshold")
+
+    first_rel = int(moved_indices[0])
+    return slice(max(start, start + first_rel - margin), stop)
 
 
 def build_lerobot_features(
@@ -664,6 +801,10 @@ def convert_hdf5_to_lerobot(
     crf: int = 23,
     trim_hold: bool = True,
     keep_margin: int = 2,
+    trim_still_leading: bool = False,
+    still_arm_eps: float = 0.015,
+    still_gripper_eps: float = 0.002,
+    still_keep_margin: int = 2,
     max_dropped_ticks: int | None = 0,
     max_sync_skew_ms: float | None = None,
     min_frames: int = 10,
@@ -686,6 +827,9 @@ def convert_hdf5_to_lerobot(
         raise ValueError(f"limit must be positive, got {limit}")
     if keep_margin < 0:
         raise ValueError(f"keep_margin must be >= 0, got {keep_margin}")
+    _validate_positive_real("still_arm_eps", still_arm_eps)
+    _validate_positive_real("still_gripper_eps", still_gripper_eps)
+    _validate_nonneg_int("still_keep_margin", still_keep_margin)
     if max_dropped_ticks is not None and max_dropped_ticks < 0:
         max_dropped_ticks = None
     if max_sync_skew_ms is not None:
@@ -852,10 +996,26 @@ def convert_hdf5_to_lerobot(
                 else:
                     ep_slice = slice(0, orig_frames)
 
+                if trim_still_leading:
+                    try:
+                        ep_slice = trim_still_leading_slice(
+                            qpos,
+                            action,
+                            base_slice=ep_slice,
+                            arm_eps=still_arm_eps,
+                            gripper_eps=still_gripper_eps,
+                            keep_margin=still_keep_margin,
+                        )
+                    except ValueError as exc:
+                        reason = str(exc)
+                        print(f"[SKIP] {ep_path.name}: {reason}", flush=True)
+                        runtime_skipped.append((ep_path, reason))
+                        continue
+
                 kept_frames = int(ep_slice.stop - ep_slice.start)
                 if kept_frames < min_frames:
                     reason = (
-                        f"too few frames after hold trimming ({kept_frames} < {min_frames})"
+                        f"too few frames after trimming ({kept_frames} < {min_frames})"
                     )
                     print(f"[SKIP] {ep_path.name}: {reason}", flush=True)
                     runtime_skipped.append((ep_path, reason))
@@ -917,12 +1077,12 @@ def convert_hdf5_to_lerobot(
             elapsed = time.monotonic() - start_time
             print(
                 f"[{idx}/{total_candidates}] {ep_path.name}: {orig_frames} -> {kept_frames} "
-                f"frames (trimmed {trimmed} hold) | elapsed {_format_elapsed(elapsed)}",
+                f"frames (trimmed {trimmed} frames) | elapsed {_format_elapsed(elapsed)}",
                 flush=True,
             )
 
         if converted == 0:
-            raise RuntimeError("No episodes remained after hold trimming and filtering")
+            raise RuntimeError("No episodes remained after trimming and filtering")
 
         dataset.finalize()
         dataset = None
@@ -1018,6 +1178,29 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Boundary hold frames to keep on each trimmed side (default: %(default)s)",
     )
     parser.add_argument(
+        "--trim-still-leading",
+        action="store_true",
+        help="Trim leading stationary frames where qpos and action stay near the start pose",
+    )
+    parser.add_argument(
+        "--still-arm-eps",
+        type=float,
+        default=0.015,
+        help="Arm motion threshold (rad) for --trim-still-leading (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--still-gripper-eps",
+        type=float,
+        default=0.002,
+        help="Gripper motion threshold for --trim-still-leading when D==7 (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--still-keep-margin",
+        type=int,
+        default=2,
+        help="Leading still frames to keep before first motion (default: %(default)s)",
+    )
+    parser.add_argument(
         "--max-dropped-ticks",
         type=int,
         default=0,
@@ -1089,6 +1272,10 @@ def main(argv: list[str] | None = None) -> int:
         crf=args.crf,
         trim_hold=not args.no_trim_hold,
         keep_margin=args.keep_margin,
+        trim_still_leading=args.trim_still_leading,
+        still_arm_eps=args.still_arm_eps,
+        still_gripper_eps=args.still_gripper_eps,
+        still_keep_margin=args.still_keep_margin,
         max_dropped_ticks=max_dropped,
         max_sync_skew_ms=args.max_sync_skew_ms,
         min_frames=args.min_frames,
@@ -1101,7 +1288,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(
         f"[DONE] Converted {summary['num_episodes']} episodes, "
-        f"{summary['num_frames']} frames (trimmed {summary['trimmed_frames']} hold, "
+        f"{summary['num_frames']} frames (trimmed {summary['trimmed_frames']} frames, "
         f"skipped {len(summary['skipped'])}) -> {summary['output_dir']} "
         f"in {_format_elapsed(summary['elapsed_s'])}",
         flush=True,

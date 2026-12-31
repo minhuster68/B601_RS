@@ -8,4 +8,9 @@ install(PROGRAMS scripts/leader_probe.py scripts/leader_joint_states.py scripts/
 install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME} PATTERN "__pycache__" EXCLUDE)
 install(FILES README.md DESTINATION share/${PROJECT_NAME})
 
+if(BUILD_TESTING)
+  find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(leader_follower test/test_leader_follower.py)
+endif()
+
 ament_package()

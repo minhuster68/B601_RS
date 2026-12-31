@@ -18,10 +18,12 @@ if str(SCRIPTS) not in sys.path:
 
 import convert_hdf5_to_lerobot as conv_mod
 from convert_hdf5_to_lerobot import (
+    _build_arg_parser,
     _check_encoder_dropped_frames,
     _close_streaming_encoder_safely,
     _create_tar_archive,
     _decode_attr_str_list,
+    _validate_positive_real,
     _wait_for_encoder_space,
     build_lerobot_features,
     convert_hdf5_to_lerobot,
@@ -29,6 +31,7 @@ from convert_hdf5_to_lerobot import (
     parse_resize,
     scan_hdf5_episodes,
     trim_hold_slice,
+    trim_still_leading_slice,
 )
 from episode_io import JOINT_NAMES, save_episode_hdf5
 
@@ -189,6 +192,203 @@ def test_trim_hold_slice_strict_dtype_validation():
     neg_int = np.array([[0, 0], [-1, 0], [0, 0]], dtype=np.int8)
     with pytest.raises(ValueError, match=r"\{0, 1\}"):
         trim_hold_slice(neg_int)
+
+
+# ---------------------------------------------------------------------------
+# trim_still_leading_slice
+# ---------------------------------------------------------------------------
+
+def test_trim_still_leading_slice_motion_triggers_and_margin():
+    # Triggered by arm qpos motion at frame 6
+    qpos = np.zeros((15, 7), dtype=np.float32)
+    action = np.zeros((15, 7), dtype=np.float32)
+    qpos[6:, 2] = 0.02
+    assert trim_still_leading_slice(qpos, action, arm_eps=0.015, gripper_eps=0.002, keep_margin=2) == slice(4, 15)
+    assert trim_still_leading_slice(qpos, action, arm_eps=0.015, gripper_eps=0.002, keep_margin=0) == slice(6, 15)
+    assert trim_still_leading_slice(qpos, action, arm_eps=0.015, gripper_eps=0.002, keep_margin=10) == slice(0, 15)
+
+    # Triggered by arm action motion at frame 5
+    qpos = np.zeros((12, 7), dtype=np.float32)
+    action = np.zeros((12, 7), dtype=np.float32)
+    action[5:, 0] = -0.02
+    assert trim_still_leading_slice(qpos, action, arm_eps=0.015, gripper_eps=0.002, keep_margin=2) == slice(3, 12)
+
+    # Triggered by gripper qpos motion at frame 7 (below arm_eps, above gripper_eps)
+    qpos = np.zeros((12, 7), dtype=np.float32)
+    action = np.zeros((12, 7), dtype=np.float32)
+    qpos[7:, 6] = 0.005
+    assert trim_still_leading_slice(qpos, action, arm_eps=0.015, gripper_eps=0.002, keep_margin=1) == slice(6, 12)
+
+    # Triggered by gripper action motion at frame 8
+    qpos = np.zeros((12, 7), dtype=np.float32)
+    action = np.zeros((12, 7), dtype=np.float32)
+    action[8:, 6] = -0.003
+    assert trim_still_leading_slice(qpos, action, arm_eps=0.015, gripper_eps=0.002, keep_margin=2) == slice(6, 12)
+
+    # first_rel == 0: action[start] already differs from qpos[start] by > arm_eps
+    qpos = np.zeros((10, 7), dtype=np.float64)
+    action = np.zeros((10, 7), dtype=np.float64)
+    action[0, 1] = 0.02
+    assert trim_still_leading_slice(qpos, action, arm_eps=0.015, gripper_eps=0.002, keep_margin=2) == slice(0, 10)
+    action[3, 1] = 0.02
+    assert trim_still_leading_slice(qpos, action, base_slice=slice(3, 9), arm_eps=0.015, gripper_eps=0.002, keep_margin=2) == slice(3, 9)
+
+    # first_rel == len - 1: motion only on final frame
+    qpos = np.zeros((10, 7), dtype=np.float64)
+    action = np.zeros((10, 7), dtype=np.float64)
+    qpos[9, 0] = 0.05
+    assert trim_still_leading_slice(qpos, action, arm_eps=0.015, gripper_eps=0.002, keep_margin=2) == slice(7, 10)
+    assert trim_still_leading_slice(qpos, action, arm_eps=0.015, gripper_eps=0.002, keep_margin=0) == slice(9, 10)
+
+    # Exact threshold equality (== arm_eps / == gripper_eps) must NOT trigger
+    qpos = np.zeros((10, 7), dtype=np.float64)
+    action = np.zeros((10, 7), dtype=np.float64)
+    qpos[4:, :6] = 0.5
+    action[4:, :6] = -0.5
+    qpos[4:, 6] = 0.25
+    action[4:, 6] = -0.25
+    with pytest.raises(ValueError, match="no motion"):
+        trim_still_leading_slice(qpos, action, arm_eps=0.5, gripper_eps=0.25, keep_margin=0)
+    # Slightly above arm_eps or gripper_eps triggers at frame 4
+    qpos_arm = qpos.copy()
+    qpos_arm[4:, 0] = 0.5 + 1e-6
+    assert trim_still_leading_slice(qpos_arm, action, arm_eps=0.5, gripper_eps=0.25, keep_margin=1) == slice(3, 10)
+    action_grip = action.copy()
+    action_grip[4:, 6] = -(0.25 + 1e-6)
+    assert trim_still_leading_slice(qpos, action_grip, arm_eps=0.5, gripper_eps=0.25, keep_margin=1) == slice(3, 10)
+
+
+def test_trim_still_leading_slice_respects_base_slice():
+    qpos = np.zeros((20, 7), dtype=np.float32)
+    action = np.zeros((20, 7), dtype=np.float32)
+    # Reference pose at base_slice.start=4 is 1.0; frame 0..3 differ wildly but are outside base_slice.
+    qpos[:4, 0] = 5.0
+    qpos[4:17, 0] = 1.0
+    action[4:17, 0] = 1.0
+    # First motion relative to frame 4 happens at frame 9 (rel=5); keep_margin=2 -> start=7, stop preserved at 17.
+    qpos[9:17, 1] = 0.05
+    assert trim_still_leading_slice(
+        qpos, action, base_slice=slice(4, 17), arm_eps=0.015, gripper_eps=0.002, keep_margin=2
+    ) == slice(7, 17)
+    # Never steps earlier than base_slice.start
+    assert trim_still_leading_slice(
+        qpos, action, base_slice=slice(4, 17), arm_eps=0.015, gripper_eps=0.002, keep_margin=10
+    ) == slice(4, 17)
+
+    # slice(None, None) covers full episode
+    qpos_full = np.zeros((20, 7), dtype=np.float32)
+    action_full = np.zeros((20, 7), dtype=np.float32)
+    qpos_full[6:, 0] = 0.05
+    assert trim_still_leading_slice(
+        qpos_full, action_full, base_slice=slice(None, None), arm_eps=0.015, gripper_eps=0.002, keep_margin=2
+    ) == slice(4, 20)
+
+    # Negative bounds resolve via slice.indices(T)
+    qpos_neg = np.zeros((20, 7), dtype=np.float32)
+    action_neg = np.zeros((20, 7), dtype=np.float32)
+    qpos_neg[14:18, 0] = 0.05
+    assert trim_still_leading_slice(
+        qpos_neg, action_neg, base_slice=slice(-10, -2), arm_eps=0.015, gripper_eps=0.002, keep_margin=1
+    ) == slice(13, 18)
+
+    # Reject step != 1 (including -1 and bool), empty/out-of-range, non-int bounds, and non-slice
+    for bad_step in (2, -1, True, np.bool_(True)):
+        with pytest.raises(ValueError, match="step"):
+            trim_still_leading_slice(qpos, action, base_slice=slice(0, 10, bad_step))
+    for empty_slice in (slice(10, 10), slice(15, 5), slice(20, None), slice(25, 30)):
+        with pytest.raises(ValueError, match="empty"):
+            trim_still_leading_slice(qpos, action, base_slice=empty_slice)
+    for bad_bounds in (slice(1.5, 10), slice(0, "10"), slice(True, 10), slice(0, False), slice(0, 10, 1.0)):
+        with pytest.raises(ValueError, match="base_slice"):
+            trim_still_leading_slice(qpos, action, base_slice=bad_bounds)
+    with pytest.raises(ValueError, match="base_slice"):
+        trim_still_leading_slice(qpos, action, base_slice=(0, 10))  # type: ignore[arg-type]
+
+
+def test_trim_still_leading_slice_non_7_dim():
+    qpos = np.zeros((10, 3), dtype=np.float32)
+    action = np.zeros((10, 3), dtype=np.float32)
+    # Below arm_eps=0.015 -> still ignored even though > gripper_eps=0.002
+    qpos[2:, 2] = 0.005
+    # Above arm_eps at frame 6
+    action[6:, 2] = 0.02
+    assert trim_still_leading_slice(qpos, action, arm_eps=0.015, gripper_eps=0.002, keep_margin=1) == slice(5, 10)
+
+
+def test_trim_still_leading_slice_validation_errors():
+    still_q = np.zeros((10, 7), dtype=np.float32)
+    still_a = np.zeros((10, 7), dtype=np.float32)
+
+    # 100%-still episode
+    with pytest.raises(ValueError, match="no motion"):
+        trim_still_leading_slice(still_q, still_a)
+
+    # Non-2D, mismatched, or empty shapes
+    with pytest.raises(ValueError, match="2D"):
+        trim_still_leading_slice(np.zeros((10,)), np.zeros((10,)))
+    with pytest.raises(ValueError, match="shape"):
+        trim_still_leading_slice(np.zeros((10, 7)), np.zeros((10, 6)))
+    with pytest.raises(ValueError, match="T > 0"):
+        trim_still_leading_slice(np.zeros((0, 7)), np.zeros((0, 7)))
+    with pytest.raises(ValueError, match="D >= 1"):
+        trim_still_leading_slice(np.zeros((5, 0)), np.zeros((5, 0)))
+
+    # NaN / Inf in slice
+    moving_q = np.zeros((10, 7), dtype=np.float32)
+    moving_a = np.zeros((10, 7), dtype=np.float32)
+    moving_q[8:, 0] = 0.5
+    bad_q = moving_q.copy()
+    bad_q[2, 0] = np.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        trim_still_leading_slice(bad_q, moving_a)
+    bad_a = moving_a.copy()
+    bad_a[3, 1] = np.inf
+    with pytest.raises(ValueError, match="non-finite"):
+        trim_still_leading_slice(moving_q, bad_a)
+    # Non-finite outside base_slice should be ignored
+    assert trim_still_leading_slice(bad_q, moving_a, base_slice=slice(4, 10), keep_margin=1) == slice(7, 10)
+
+    # Invalid thresholds (including huge Python ints)
+    for bad_eps in (0.0, -0.01, True, False, np.nan, np.inf, "0.015", 10**400, -10**400):
+        with pytest.raises(ValueError, match="arm_eps"):
+            trim_still_leading_slice(moving_q, moving_a, arm_eps=bad_eps)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="gripper_eps"):
+            trim_still_leading_slice(moving_q, moving_a, gripper_eps=bad_eps)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="huge_eps"):
+        _validate_positive_real("huge_eps", 10**400)
+
+    # Invalid keep_margin
+    for bad_margin in (-1, True, False, 1.5, "2"):
+        with pytest.raises(ValueError, match="keep_margin"):
+            trim_still_leading_slice(moving_q, moving_a, keep_margin=bad_margin)  # type: ignore[arg-type]
+
+    # Real integer / half-float dtypes work without wraparound or overflow
+    u8_q = np.full((10, 7), 200, dtype=np.uint8)
+    u8_a = np.full((10, 7), 190, dtype=np.uint8)  # 190 - 200 would wrap to 246 if uint8
+    u8_q[5:, 0] = 220
+    assert trim_still_leading_slice(u8_q, u8_a, arm_eps=15, gripper_eps=15, keep_margin=1) == slice(4, 10)
+
+    i8_q = np.full((10, 7), -100, dtype=np.int8)
+    i8_a = np.full((10, 7), -100, dtype=np.int8)
+    i8_q[6:, 0] = 100  # 100 - (-100) = 200 would overflow int8
+    assert trim_still_leading_slice(i8_q, i8_a, arm_eps=150, gripper_eps=1, keep_margin=2) == slice(4, 10)
+
+    f16_q = np.full((10, 7), -40000.0, dtype=np.float16)
+    f16_a = np.full((10, 7), -40000.0, dtype=np.float16)
+    f16_q[5:, 0] = 40000.0  # 40000 - (-40000) = 80000 overflows float16
+    assert trim_still_leading_slice(f16_q, f16_a, arm_eps=50000.0, gripper_eps=1.0, keep_margin=1) == slice(4, 10)
+
+    # Non-real numeric dtypes must raise ValueError
+    for bad_arr in (
+        np.zeros((10, 7), dtype=bool),
+        np.zeros((10, 7), dtype=np.complex128),
+        np.zeros((10, 7), dtype=object),
+        np.full((10, 7), "0.0", dtype=str),
+    ):
+        with pytest.raises(ValueError, match="dtype"):
+            trim_still_leading_slice(bad_arr, moving_a)
+        with pytest.raises(ValueError, match="dtype"):
+            trim_still_leading_slice(moving_q, bad_arr)
 
 
 def test_decode_attr_str_list_scalars_and_empty():
@@ -478,6 +678,111 @@ def test_convert_hdf5_to_lerobot_roundtrip(tmp_path):
     assert ds_img.meta.features["observation.images.cam_ext"]["dtype"] == "image"
 
 
+def _write_custom_motion_episode(
+    path: Path,
+    qpos: np.ndarray,
+    action: np.ndarray,
+    leading_hold: int = 0,
+    trailing_hold: int = 0,
+    fps: float = 30.0,
+    height: int = 64,
+    width: int = 64,
+) -> Path:
+    num_frames = int(qpos.shape[0])
+    samples = []
+    for i in range(num_frames):
+        is_hold = (i < leading_hold) or (i >= num_frames - trailing_hold)
+        samples.append(
+            {
+                "time": i / fps,
+                "qpos": np.asarray(qpos[i], dtype=np.float32),
+                "qvel": np.zeros(len(JOINT_NAMES), dtype=np.float32),
+                "action": np.asarray(action[i], dtype=np.float32),
+                "action_is_hold": np.array((is_hold, is_hold), dtype=bool),
+                "sync_skew_ms": 1.5,
+                "images": {
+                    "cam_ext": np.full((height, width, 3), (255, 0, 0), dtype=np.uint8),
+                    "cam_wrist": np.full((height, width, 3), (0, 0, 255), dtype=np.uint8),
+                },
+            }
+        )
+    metadata = {
+        "task": "pick_corner_bracket",
+        "language_instruction": "pick up the corner bracket",
+        "fps": fps,
+        "teleop_mode": "spacemouse",
+        "joint_names": list(JOINT_NAMES),
+        "camera_names": ["cam_ext", "cam_wrist"],
+        "tactile_names": [],
+        "dropped_ticks": 0,
+    }
+    return save_episode_hdf5(path, samples, metadata)
+
+
+def test_convert_hdf5_to_lerobot_trim_still_leading_roundtrip(tmp_path):
+    pytest.importorskip("lerobot.utils.feature_utils")
+    video_cfg_mod = pytest.importorskip("lerobot.configs.video")
+    if not hasattr(video_cfg_mod, "RGBEncoderConfig"):
+        pytest.skip("LeRobot 0.7.1+ RGBEncoderConfig not available")
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+    in_dir = tmp_path / "hdf5_still_in"
+    out_dir = tmp_path / "lerobot_still_out"
+    repo_id = "local/test_b601_trim_still_leading"
+
+    # ep0: 25 frames, leading_hold=4, trailing_hold=2 -> hold slice [2..25).
+    # Frames 0..9 still at 0.1; frames 10..24 move by +0.05/step on joint 0.
+    # With still_keep_margin=2 -> [8..25) = 17 frames (trimmed 8).
+    q0 = np.full((25, 7), 0.1, dtype=np.float32)
+    a0 = np.full((25, 7), 0.1, dtype=np.float32)
+    for i in range(10, 25):
+        q0[i, 0] = 0.1 + 0.05 * (i - 9)
+        a0[i, 0] = 0.1 + 0.05 * (i - 9)
+    _write_custom_motion_episode(
+        in_dir / "episode_0000.hdf5", q0, a0, leading_hold=4, trailing_hold=2
+    )
+
+    # ep1: 18 frames, 100% still -> skipped cleanly.
+    q1 = np.full((18, 7), 0.2, dtype=np.float32)
+    a1 = np.full((18, 7), 0.2, dtype=np.float32)
+    _write_custom_motion_episode(
+        in_dir / "episode_0001.hdf5", q1, a1, leading_hold=2, trailing_hold=0
+    )
+
+    # ep2: 18 frames, still on 0..11, moving on 12..17 -> [10..18) = 8 frames < min_frames=10 -> skipped cleanly.
+    q2 = np.full((18, 7), 0.3, dtype=np.float32)
+    a2 = np.full((18, 7), 0.3, dtype=np.float32)
+    for i in range(12, 18):
+        q2[i, 0] = 0.3 + 0.05 * (i - 11)
+        a2[i, 0] = 0.3 + 0.05 * (i - 11)
+    _write_custom_motion_episode(in_dir / "episode_0002.hdf5", q2, a2)
+
+    summary = convert_hdf5_to_lerobot(
+        input_dir=in_dir,
+        output_dir=out_dir,
+        repo_id=repo_id,
+        keep_margin=2,
+        trim_still_leading=True,
+        still_arm_eps=0.015,
+        still_gripper_eps=0.002,
+        still_keep_margin=2,
+        min_frames=10,
+    )
+    assert summary["num_episodes"] == 1
+    assert summary["num_frames"] == 17
+    assert summary["trimmed_frames"] == 8
+    skipped_map = {p.name: reason for p, reason in summary["skipped"]}
+    assert set(skipped_map.keys()) == {"episode_0001.hdf5", "episode_0002.hdf5"}
+    assert "no motion" in skipped_map["episode_0001.hdf5"]
+    assert "too few frames after trimming (8 < 10)" in skipped_map["episode_0002.hdf5"]
+
+    ds = LeRobotDataset(repo_id=repo_id, root=out_dir)
+    assert ds.num_episodes == 1
+    assert ds.num_frames == 17
+    assert np.allclose(ds[0]["observation.state"].numpy(), np.full(7, 0.1, dtype=np.float32))
+    assert np.isclose(ds[2]["observation.state"].numpy()[0], 0.15)
+
+
 # ---------------------------------------------------------------------------
 # Streaming encoder helpers (using .writer, NOT ._writer)
 # ---------------------------------------------------------------------------
@@ -605,6 +910,36 @@ def test_overwrite_safety_guards_and_non_deletion(tmp_path):
             input_dir=in_dir, output_dir=out_dir, max_sync_skew_ms=float("nan")
         )
 
+    # Invalid still-trim parameters rejected upfront before touching output_dir
+    for bad_eps in (0.0, -0.01, float("nan"), float("inf"), True, 10**400):
+        with pytest.raises(ValueError, match="still_arm_eps"):
+            convert_hdf5_to_lerobot(
+                input_dir=in_dir,
+                output_dir=out_dir,
+                overwrite=True,
+                trim_still_leading=True,
+                still_arm_eps=bad_eps,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="still_gripper_eps"):
+            convert_hdf5_to_lerobot(
+                input_dir=in_dir,
+                output_dir=out_dir,
+                overwrite=True,
+                trim_still_leading=True,
+                still_gripper_eps=bad_eps,  # type: ignore[arg-type]
+            )
+    for bad_margin in (-1, True, 1.5):
+        with pytest.raises(ValueError, match="still_keep_margin"):
+            convert_hdf5_to_lerobot(
+                input_dir=in_dir,
+                output_dir=out_dir,
+                overwrite=True,
+                trim_still_leading=True,
+                still_keep_margin=bad_margin,  # type: ignore[arg-type]
+            )
+    assert sentinel.exists()
+    assert sentinel.read_text() == "do not delete"
+
 
 def test_create_tar_archive_safety(tmp_path):
     src = tmp_path / "dataset"
@@ -662,3 +997,38 @@ def test_cli_main_negative_max_dropped_ticks(tmp_path, monkeypatch):
     assert rc == 0
     assert captured["max_dropped_ticks"] is None
     assert captured["encoder_queue_maxsize"] == 16
+    assert captured["trim_still_leading"] is False
+    assert captured["still_arm_eps"] == pytest.approx(0.015)
+    assert captured["still_gripper_eps"] == pytest.approx(0.002)
+    assert captured["still_keep_margin"] == 2
+
+
+def test_cli_arg_parser_trim_still_leading_defaults_and_overrides(tmp_path):
+    parser = _build_arg_parser()
+    defaults = parser.parse_args(
+        ["--input-dir", str(tmp_path / "in"), "--output-dir", str(tmp_path / "out")]
+    )
+    assert defaults.trim_still_leading is False
+    assert defaults.still_arm_eps == pytest.approx(0.015)
+    assert defaults.still_gripper_eps == pytest.approx(0.002)
+    assert defaults.still_keep_margin == 2
+
+    parsed = parser.parse_args(
+        [
+            "--input-dir",
+            str(tmp_path / "in"),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--trim-still-leading",
+            "--still-arm-eps",
+            "0.03",
+            "--still-gripper-eps",
+            "0.005",
+            "--still-keep-margin",
+            "4",
+        ]
+    )
+    assert parsed.trim_still_leading is True
+    assert parsed.still_arm_eps == pytest.approx(0.03)
+    assert parsed.still_gripper_eps == pytest.approx(0.005)
+    assert parsed.still_keep_margin == 4

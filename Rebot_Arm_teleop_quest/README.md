@@ -235,9 +235,12 @@ home; sau home, thả/bóp trigger lại để mở nếu cần. Không ép thê
   encoder. Thả rồi bóp grip lại nếu muốn tiếp tục teleop.
 - Mất dữ liệu hoặc lỗi tracking guard cũng hủy home, không tự chạy lại khi
   kết nối trở lại. Cần thả/bấm A lại để yêu cầu mới.
-- Home đi theo lệnh góc khớp, có giới hạn vận tốc/gia tốc hiện tại; không
-  giữ nguyên XYZ/hướng TCP trên đường đi. Không có planner tránh va chạm.
-  Dọn vùng chuyển động và thử đường đi bằng preview trước khi dùng control.
+- Home đi theo lệnh góc khớp, dùng giới hạn vận tốc/gia tốc nhẹ riêng từ
+  `config/teleop.yaml` (`home_velocity_rad_s`, `home_acceleration_rad_s2`,
+  `home_gripper_velocity_m_s`, `home_gripper_acceleration_m_s2`) để nằm gọn
+  trong tracking guard của chế độ MIT; không giữ nguyên XYZ/hướng TCP trên đường đi.
+  Không có planner tránh va chạm. Dọn vùng chuyển động và thử đường đi bằng
+  preview trước khi dùng control.
 - Home zero là mục tiêu đặt tên riêng, được phép tới hard limit 0 của
   joint2/joint3 thay vì chừa margin 0.02 rad như IK teleop. Giới hạn cứng,
   kiểm tra encoder và tracking của driver không đổi. Nếu YAML thu hẹp biên

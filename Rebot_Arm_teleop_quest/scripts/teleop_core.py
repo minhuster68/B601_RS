@@ -101,15 +101,26 @@ class Kinematics:
 class TeleopPolicy:
     def __init__(self, kin, timeout=.3, feedback_timeout=.15, live=False,
                  acceleration=.5, gripper_acceleration=.03, margin=.02,
-                 rotation_mode='fixed', compliant_gripper=False):
+                 rotation_mode='fixed', compliant_gripper=False,
+                 home_velocity=.7, home_acceleration=1.,
+                 home_gripper_velocity=.06, home_gripper_acceleration=.15):
         if rotation_mode not in ('fixed', 'rpy'):
             raise ValueError('rotation_mode must be fixed or rpy')
         if min(timeout, feedback_timeout, acceleration, gripper_acceleration, margin) <= 0:
             raise ValueError('Timeouts, accelerations and soft margin must be positive')
+        home_limits = (home_velocity, home_acceleration, home_gripper_velocity, home_gripper_acceleration)
+        if any(
+            not isinstance(v, (int, float, np.integer, np.floating)) or isinstance(v, bool)
+            or not np.isfinite(v) or v <= 0
+            for v in home_limits
+        ):
+            raise ValueError('Home velocities and accelerations must be finite and positive')
         if np.any(kin.upper[:6] - kin.lower[:6] <= 2 * margin):
             raise ValueError('Soft margin consumes joint range')
         self.kin, self.timeout, self.feedback_timeout, self.live = kin, timeout, feedback_timeout, live
         self.acceleration = np.array([acceleration] * 6 + [gripper_acceleration])
+        self.home_velocity = np.array([home_velocity] * 6 + [home_gripper_velocity], dtype=float)
+        self.home_acceleration = np.array([home_acceleration] * 6 + [home_gripper_acceleration], dtype=float)
         self.margin = margin
         self.rotation_mode = rotation_mode
         self.compliant_gripper = compliant_gripper
@@ -336,10 +347,12 @@ class TeleopPolicy:
             measured = self.measured[6]
             desired[6] = np.clip(desired[6], measured - lead, measured + lead)
         # Braking-distance speed envelope plus acceleration and hard position bounds.
+        step_velocity = np.minimum(self.kin.velocity, self.home_velocity) if self.home_active else self.kin.velocity
+        step_accel = np.minimum(self.acceleration, self.home_acceleration) if self.home_active else self.acceleration
         delta = desired - self.command
-        limit_speed = np.minimum(self.kin.velocity, np.sqrt(2 * self.acceleration * np.abs(delta)))
+        limit_speed = np.minimum(step_velocity, np.sqrt(2 * step_accel * np.abs(delta)))
         wanted = np.sign(delta) * np.minimum(np.abs(delta) / dt, limit_speed)
-        speed = np.clip(wanted, self.speed - self.acceleration * dt, self.speed + self.acceleration * dt)
+        speed = np.clip(wanted, self.speed - step_accel * dt, self.speed + step_accel * dt)
         next_q = self.command + speed * dt
         crossed = (desired - self.command) * (desired - next_q) <= 0
         next_q[crossed] = desired[crossed]

@@ -21,6 +21,10 @@ _TUNING_KEYS = (
     'gripper_acceleration_m_s2',
     'controller_acceleration_rad_s2',
     'controller_gripper_acceleration_m_s2',
+    'home_velocity_rad_s',
+    'home_acceleration_rad_s2',
+    'home_gripper_velocity_m_s',
+    'home_gripper_acceleration_m_s2',
 )
 _CONTROLLER_ONLY_KEYS = {
     'command_timeout_s',
@@ -49,6 +53,16 @@ def _validate_tuning(tuning):
         raise ValueError(
             f"controller_gripper_acceleration_m_s2 ({tuning['controller_gripper_acceleration_m_s2']}) "
             f"must be >= gripper_acceleration_m_s2 ({tuning['gripper_acceleration_m_s2']})"
+        )
+    if tuning['home_acceleration_rad_s2'] > tuning['controller_acceleration_rad_s2']:
+        raise ValueError(
+            f"home_acceleration_rad_s2 ({tuning['home_acceleration_rad_s2']}) "
+            f"must be <= controller_acceleration_rad_s2 ({tuning['controller_acceleration_rad_s2']})"
+        )
+    if tuning['home_gripper_acceleration_m_s2'] > tuning['controller_gripper_acceleration_m_s2']:
+        raise ValueError(
+            f"home_gripper_acceleration_m_s2 ({tuning['home_gripper_acceleration_m_s2']}) "
+            f"must be <= controller_gripper_acceleration_m_s2 ({tuning['controller_gripper_acceleration_m_s2']})"
         )
 
 

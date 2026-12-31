@@ -111,12 +111,21 @@ khiển giữ vị trí encoder và hủy bám. Sau khi encoder có dữ liệu 
 **Enter** một lần để bật bám từ dáng hiện tại.
 
 Launch chạy với `terminal_enter:=false` hoặc từ môi trường không có terminal
-vẫn có thể dùng service `enable_following`.
+vẫn có thể dùng service `enable_following` và `go_home`.
 
 ```bash
 ros2 service call /leader_follower/enable_following std_srvs/srv/SetBool '{data: true}'
 ros2 service call /leader_follower/enable_following std_srvs/srv/SetBool '{data: false}'
+ros2 service call /leader_follower/go_home std_srvs/srv/Trigger '{}'
 ```
+
+Để đưa follower về vị trí home URDF zero `(0, 0, 0, 0, 0, 0, 0)` (tay về zero,
+kẹp đóng) với tốc độ/gia tốc nhẹ, gõ **`h`** hoặc **`home`** rồi nhấn Enter
+trong terminal đang chạy launch (hoặc gọi service `/leader_follower/go_home`).
+Nếu đang bám, bám sẽ tự ngắt trước khi về home; khi về home xong bám vẫn ở
+trạng thái tắt. Trong lúc đang về home, nhấn **Enter** (hoặc gõ lại `h` /
+`home`) để hủy ngay và giữ nguyên vị trí đo được — nhấn Enter khi đang home sẽ
+không bật lại bám.
 
 Lệnh `false` dừng bám và giữ vị trí khi phần cứng còn phản hồi. Driver có thể
 nhả mô-men nếu tắt launch hoặc xảy ra lỗi CAN, nên đỡ tay trước khi dừng launch.

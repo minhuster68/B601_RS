@@ -624,9 +624,17 @@ def test_launch_tuning_validation_and_defaults():
     bad_grip = dict(base, controller_gripper_acceleration_m_s2=base['gripper_acceleration_m_s2'] - .01)
     with pytest.raises(ValueError):
         validate(bad_grip)
+    bad_home_arm = dict(base, home_acceleration_rad_s2=base['controller_acceleration_rad_s2'] + .1)
+    with pytest.raises(ValueError):
+        validate(bad_home_arm)
+    bad_home_grip = dict(base, home_gripper_acceleration_m_s2=base['controller_gripper_acceleration_m_s2'] + .01)
+    with pytest.raises(ValueError):
+        validate(bad_home_grip)
     for key in ('rate_hz', 'input_timeout_s', 'command_timeout_s', 'soft_margin_rad',
                 'acceleration_rad_s2', 'gripper_acceleration_m_s2',
-                'controller_acceleration_rad_s2', 'controller_gripper_acceleration_m_s2'):
+                'controller_acceleration_rad_s2', 'controller_gripper_acceleration_m_s2',
+                'home_velocity_rad_s', 'home_acceleration_rad_s2',
+                'home_gripper_velocity_m_s', 'home_gripper_acceleration_m_s2'):
         for bad_val in (0, -1., float('nan'), float('inf'), True, '4.0'):
             with pytest.raises(ValueError):
                 validate(dict(base, **{key: bad_val}))
@@ -641,3 +649,135 @@ def test_launch_tuning_validation_and_defaults():
             defaults[entity.name] = entity.default_value[0].text
     assert defaults['ik_backend'] == 'pinocchio'
     assert defaults['mode'] == 'preview'
+
+
+def test_home_uses_dedicated_velocity_and_acceleration_limits(kin):
+    with pytest.raises(ValueError):
+        TeleopPolicy(kin, home_velocity=0.)
+    with pytest.raises(ValueError):
+        TeleopPolicy(kin, home_acceleration=-1.)
+    with pytest.raises(ValueError):
+        TeleopPolicy(kin, home_gripper_velocity=float('nan'))
+    with pytest.raises(ValueError):
+        TeleopPolicy(kin, home_gripper_acceleration=float('inf'))
+    with pytest.raises(ValueError):
+        TeleopPolicy(kin, home_velocity=True)
+    for bad in ('bad', None, True):
+        with pytest.raises(ValueError):
+            TeleopPolicy(kin, home_velocity=bad)
+        with pytest.raises(ValueError):
+            TeleopPolicy(kin, home_acceleration=bad)
+        with pytest.raises(ValueError):
+            TeleopPolicy(kin, home_gripper_velocity=bad)
+        with pytest.raises(ValueError):
+            TeleopPolicy(kin, home_gripper_acceleration=bad)
+
+    dt = .01
+    t = TeleopPolicy(kin, live=True, acceleration=4., gripper_acceleration=.3,
+                     home_velocity=.7, home_acceleration=1.,
+                     home_gripper_velocity=.06, home_gripper_acceleration=.15)
+    q = np.array([.8, 1.8, 1.8, 1.4, -1.0, 1.2, .04])
+    feed(t, q, 0.)
+    t.home_button_state(False, 0.)
+    assert t.home_button_state(True, dt) == 'HOME_STARTED'
+
+    prev_cmd = q.copy()
+    prev_vel = np.zeros(7)
+    max_arm_speed = 0.
+    max_arm_accel = 0.
+    max_grip_speed = 0.
+    max_grip_accel = 0.
+    for i in range(1, 500):
+        now = (i + 1) * dt
+        feed(t, q, now)
+        t.home_button_state(False, now)
+        cmd = t.tick(now, dt)
+        vel = (cmd - prev_cmd) / dt
+        acc = (vel - prev_vel) / dt
+        max_arm_speed = max(max_arm_speed, float(np.max(np.abs(vel[:6]))))
+        max_grip_speed = max(max_grip_speed, float(abs(vel[6])))
+        # Exclude the exact crossing-snap tick where a joint lands on 0 and its speed zeroes.
+        non_zero_arm = np.abs(cmd[:6]) > 1e-12
+        if np.any(non_zero_arm):
+            max_arm_accel = max(max_arm_accel, float(np.max(np.abs(acc[:6][non_zero_arm]))))
+        if abs(cmd[6]) > 1e-12:
+            max_grip_accel = max(max_grip_accel, float(abs(acc[6])))
+        prev_cmd = cmd.copy()
+        prev_vel = vel.copy()
+        q = cmd.copy()
+        if t.status == 'HOME_REACHED':
+            break
+    assert t.status == 'HOME_REACHED'
+    assert max_arm_speed <= .7 + 1e-6
+    assert max_arm_accel <= 1.0 + 1e-6
+    assert max_grip_speed <= .06 + 1e-6
+    assert max_grip_accel <= .15 + 1e-6
+
+    # After home finishes, normal TELEOP_XYZ still uses full acceleration=4.0.
+    feed(t, q, now + dt, grip=True)
+    assert t.active
+    t.origin, t.rotation = kin.fk(q)
+    t.anchor = np.zeros(3)
+    # Move enough in X/Z to require arm acceleration above 1.0 rad/s^2.
+    feed(t, q, now + 2 * dt, hand=(-.05, .05, .05), grip=True)
+    cmd1 = t.tick(now + 2 * dt, dt)
+    assert t.status == 'TELEOP_XYZ'
+    arm_accel = float(np.max(np.abs(cmd1[:6] - q[:6])) / (dt * dt))
+    assert arm_accel > 1.5, f'Expected TELEOP_XYZ to use full acceleration=4.0, got {arm_accel}'
+
+
+def test_home_from_far_pose_completes_under_mit_lag_without_tracking_guard(kin):
+    dt = .01
+    far = np.array([.8, 1.8, 1.8, 1.4, -1.0, 1.2, .04])
+
+    # MIT vel_des=0 damped motor lag: realistic first-order time constants
+    # (tau ~ 0.15 s for arm, 0.08 s for gripper). At full teleop speed 3.0 rad/s
+    # that lag is ~0.45 rad > 0.30 rad tracking guard; at home speed 0.7 rad/s
+    # it stays ~0.105 rad << 0.30 rad.
+    tau = np.array([.15] * 6 + [.08])
+    alpha = dt / (tau + dt)
+
+    t = TeleopPolicy(kin, live=True, acceleration=4., gripper_acceleration=.3,
+                     compliant_gripper=True,
+                     home_velocity=.7, home_acceleration=1.,
+                     home_gripper_velocity=.06, home_gripper_acceleration=.15)
+    q = far.copy()
+    feed(t, q, 0.)
+    t.home_button_state(False, 0.)
+    assert t.home_button_state(True, dt) == 'HOME_STARTED'
+    for i in range(1, 1000):
+        now = (i + 1) * dt
+        feed(t, q, now)
+        t.home_button_state(False, now)
+        cmd = t.tick(now, dt)
+        assert t.status != 'TRACKING_GUARD', f'Unexpected TRACKING_GUARD at step {i}, err={cmd - q}'
+        q = q + alpha * (cmd - q)
+        if t.status == 'HOME_REACHED':
+            break
+    assert t.status == 'HOME_REACHED'
+    np.testing.assert_allclose(q[:6], 0., atol=.005)
+    assert abs(q[6]) < .0005
+
+    # A physically stalled joint during homing must STILL trigger TRACKING_GUARD.
+    t_stall = TeleopPolicy(kin, live=True, acceleration=4., gripper_acceleration=.3,
+                           compliant_gripper=True,
+                           home_velocity=.7, home_acceleration=1.,
+                           home_gripper_velocity=.06, home_gripper_acceleration=.15)
+    q_stall = far.copy()
+    feed(t_stall, q_stall, 0.)
+    t_stall.home_button_state(False, 0.)
+    assert t_stall.home_button_state(True, dt) == 'HOME_STARTED'
+    for i in range(1, 200):
+        now = (i + 1) * dt
+        feed(t_stall, q_stall, now)
+        t_stall.home_button_state(False, now)
+        cmd = t_stall.tick(now, dt)
+        if t_stall.status == 'TRACKING_GUARD':
+            break
+        # Freeze joint2 (physically stalled); others track normally.
+        nxt = q_stall + alpha * (cmd - q_stall)
+        nxt[1] = far[1]
+        q_stall = nxt
+    assert t_stall.status == 'TRACKING_GUARD'
+    assert not t_stall.home_active and not t_stall.home_holding
+    assert any(j['joint'] == 'joint2' for j in t_stall.diagnostic['joints'])

@@ -72,6 +72,8 @@ def setup(context):
             speed_limit = joint.find("param[@name='max_velocity']")
             velocity.append(min(float(speed_limit.text), speed))
             speed_limit.text = str(velocity[-1])
+        tracking_error = [float(motors['joints'][name]['max_tracking_error']) for name in JOINTS]
+        compliant_gripper = (not mock) and motors.get('control_mode') == 'mit'
         manager_settings[CONTROLLER] = {'type': 'rebot_arm_teleop_quest/PositionStreamController'}
         controller_settings[f'/{NAMESPACE}/{CONTROLLER}'] = {'ros__parameters': {
             'joints': JOINTS, 'lower': lower, 'upper': upper,
@@ -108,6 +110,9 @@ def setup(context):
     if control:
         actions.append(Node(package=PACKAGE, executable='leader_follower.py', namespace=NAMESPACE, output='screen',
                             parameters=[{'lower': lower, 'upper': upper,
+                                         'max_velocity': velocity,
+                                         'tracking_error': tracking_error,
+                                         'compliant_gripper': compliant_gripper,
                                          'terminal_enter': value('terminal_enter') == 'true'}]))
     if value('rviz') == 'true':
         actions.append(Node(package='rviz2', executable='rviz2', namespace=NAMESPACE,

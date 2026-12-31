@@ -59,7 +59,11 @@ class QuestHardware(Node):
             acceleration=param('acceleration_rad_s2', 4.),
             gripper_acceleration=param('gripper_acceleration_m_s2', .3),
             margin=param('soft_margin_rad', .02), rotation_mode=rotation_mode,
-            compliant_gripper=self.live and motors.get('control_mode') == 'mit')
+            compliant_gripper=self.live and motors.get('control_mode') == 'mit',
+            home_velocity=param('home_velocity_rad_s', .7),
+            home_acceleration=param('home_acceleration_rad_s2', 1.),
+            home_gripper_velocity=param('home_gripper_velocity_m_s', .06),
+            home_gripper_acceleration=param('home_gripper_acceleration_m_s2', .15))
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
                          durability=DurabilityPolicy.VOLATILE)
         self.create_subscription(JointState, '/joint_states', self.feedback, qos)
@@ -83,25 +87,31 @@ class QuestHardware(Node):
         self.get_logger().info('CONTROL publication enabled. Rotation: ' + rotation_mode if self.live else
                                'PREVIEW ONLY: no motor command publisher. Release grip once, then hold to teleop. Rotation: ' + rotation_mode)
 
+    def _invalidate(self, stream):
+        was_home_active = self.policy.home_active
+        self.policy.invalidate(stream)
+        if was_home_active and not self.policy.home_active and self.policy.status != 'HOME_REACHED':
+            self.get_logger().warning(f'Home interrupted before reaching zero: {self.policy.status}')
+
     def feedback(self, msg):
         # Reject stale ROS feedback as well as missing/duplicate/non-finite joints.
         age = (self.get_clock().now().nanoseconds -
                (msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec)) * 1e-9
         values = dict(zip(msg.name, msg.position))
         if len(msg.name) != len(msg.position) or len(values) != len(msg.name) or not all(n in values for n in NAMES) or not -.05 <= age <= self.policy.feedback_timeout:
-            self.policy.invalidate('feedback'); return
+            self._invalidate('feedback'); return
         if not self.policy.feedback([values[n] for n in NAMES], time.monotonic()):
-            self.policy.invalidate('feedback')
+            self._invalidate('feedback')
 
     def pose(self, msg):
         if msg.header.frame_id != 'quest':
-            self.policy.invalidate('pose'); return
+            self._invalidate('pose'); return
         # Unity source stamps may use a different clock. Use monotonic receipt
         # time for this stream, never subtract the Quest timestamp from ROS time.
         p = msg.pose.pose.position
         q = msg.pose.pose.orientation
         if not self.policy.pose([p.x, p.y, p.z], time.monotonic(), [q.x, q.y, q.z, q.w]):
-            self.policy.invalidate('pose')
+            self._invalidate('pose')
 
     def grip(self, msg):
         homing = self.policy.home_active
@@ -119,8 +129,11 @@ class QuestHardware(Node):
 
     def update(self):
         now = time.monotonic()
+        was_home_active = self.policy.home_active
         q = self.policy.tick(now, now - self.last)
         self.last = now
+        if was_home_active and not self.policy.home_active and self.policy.status != 'HOME_REACHED':
+            self.get_logger().warning(f'Home interrupted before reaching zero: {self.policy.status}')
         detail = self.policy.diagnostic
         reason = detail['reason'] if detail else None
         # Tracking/loop stops are always logged, even after a recent IK warning.
