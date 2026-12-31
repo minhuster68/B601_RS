@@ -40,6 +40,10 @@ class Kinematics:
         self.velocity, self.tracking = np.array(self.velocity), np.array(self.tracking)
         follower = self.model.getJointId('gripper_joint2')
         self.follower = self.model.joints[follower].idx_q if follower < self.model.njoints else None
+        # Warm up Pinocchio/BLAS paths once at startup without dispatching to subclass solve().
+        q_mid = np.clip(0.5 * (self.lower + self.upper), self.lower, self.upper)
+        Kinematics.solve(self, *self.fk(q_mid), q_mid, margin=0.0)
+        self.last_ik_diagnostic = None
 
     def _forward(self, q):
         full = pin.neutral(self.model)
@@ -286,7 +290,7 @@ class TeleopPolicy:
             self.status = 'HOME_MOVING' if self.home_active else 'HOME_REACHED'
         elif self.active:
             target, target_rotation = self.requested_pose()
-            solved = self.kin.solve(target, target_rotation, self.measured, self.margin)
+            solved = self.kin.solve(target, target_rotation, self.command, self.margin)
             if solved is None:
                 # Preserve the full-goal failure; fallback solve() calls can
                 # succeed or fail for another reason and overwrite its record.
@@ -301,7 +305,7 @@ class TeleopPolicy:
                     if self.rotation_mode == 'rpy':
                         partial_rotation = pin.exp3(fraction * pin.log3(target_rotation @ base_rotation.T)) @ base_rotation
                     solved = self.kin.solve(base + fraction * (target - base), partial_rotation,
-                                            self.measured, self.margin)
+                                            self.command, self.margin)
                     if solved is not None:
                         self.diagnostic['accepted_fraction'] = fraction
                         break

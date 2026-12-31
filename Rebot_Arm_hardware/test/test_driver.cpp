@@ -1324,3 +1324,45 @@ TEST(Driver, FreedriveRejectsInvalidParametersBeforeOpeningBus)
   }
   check_rejected(freedrive_info(20.0, false));
 }
+
+TEST(Driver, ReadAppliesJitterMarginToPollPeriod)
+{
+  // 100 Hz poll (10 ms period): skips at 7 ms, polls at 9 ms (>= 0.8 * 10 ms).
+  {
+    TestSystem system;
+    auto cfg = info(true, 1);
+    cfg.hardware_parameters["poll_rate_hz"] = "100";
+    ASSERT_EQ(system.on_init(cfg), Callback::SUCCESS);
+    ASSERT_EQ(system.on_configure(rclcpp_lifecycle::State{}), Callback::SUCCESS);
+    ASSERT_EQ(system.on_activate(rclcpp_lifecycle::State{}), Callback::SUCCESS);
+    system.fake->sent.clear();
+    const auto period = rclcpp::Duration::from_seconds(0.01);
+    system.offset += std::chrono::milliseconds(7);
+    ASSERT_EQ(system.read(rclcpp::Time{}, period), Return::OK);
+    EXPECT_TRUE(system.fake->sent.empty());
+    system.offset += std::chrono::milliseconds(2);
+    ASSERT_EQ(system.read(rclcpp::Time{}, period), Return::OK);
+    EXPECT_FALSE(system.fake->sent.empty());
+    EXPECT_TRUE(std::all_of(system.fake->sent.begin(), system.fake->sent.end(),
+      [](const auto & frame) {return is_type(frame, 17);}));
+  }
+  // 50 Hz poll (20 ms period): skips at 10 ms, polls at 16 ms (>= 0.8 * 20 ms).
+  {
+    TestSystem system;
+    auto cfg = info(true, 1);
+    cfg.hardware_parameters["poll_rate_hz"] = "50";
+    ASSERT_EQ(system.on_init(cfg), Callback::SUCCESS);
+    ASSERT_EQ(system.on_configure(rclcpp_lifecycle::State{}), Callback::SUCCESS);
+    ASSERT_EQ(system.on_activate(rclcpp_lifecycle::State{}), Callback::SUCCESS);
+    system.fake->sent.clear();
+    const auto period = rclcpp::Duration::from_seconds(0.01);
+    system.offset += std::chrono::milliseconds(10);
+    ASSERT_EQ(system.read(rclcpp::Time{}, period), Return::OK);
+    EXPECT_TRUE(system.fake->sent.empty());
+    system.offset += std::chrono::milliseconds(6);
+    ASSERT_EQ(system.read(rclcpp::Time{}, period), Return::OK);
+    EXPECT_FALSE(system.fake->sent.empty());
+    EXPECT_TRUE(std::all_of(system.fake->sent.begin(), system.fake->sent.end(),
+      [](const auto & frame) {return is_type(frame, 17);}));
+  }
+}

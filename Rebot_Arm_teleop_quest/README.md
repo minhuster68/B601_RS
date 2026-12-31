@@ -70,9 +70,11 @@ mock_components, không mở CAN (kể cả khi mode control).
 - Chừa biên mềm 0.02 rad; nếu encoder đang sát hard limit, cho giữ tại chỗ
   và đi vào trong, không tự nhảy vào margin khi bật.
 - Đích không tới được thử một phần dịch chuyển, bỏ phần tích lũy ngoài biên.
-- Giới hạn vận tốc như YAML; gia tốc mặc định 0.5 rad/s² và 0.03 m/s² cho
-  kẹp. Nhận luồng Quest ở 50 Hz; controller/driver chạy 100 Hz.
-- Pose/grip/trigger timeout 0.3 s; feedback timeout theo YAML (0.15 s).
+- Giới hạn vận tốc như YAML; gia tốc shaping của node mặc định 4.0 rad/s² và
+  0.3 m/s² cho kẹp, còn trần an toàn độc lập của controller là 15.0 rad/s² và
+  0.8 m/s² (khớp với `leader_hardware.launch.py`) để tránh trễ phanh kép. Node
+  teleop, controller và driver chạy 100 Hz; backend IK mặc định là `pinocchio`.
+- Pose/grip/trigger timeout 0.5 s; feedback timeout theo YAML (0.15 s).
 - Thả grip chốt giữ tay; mất luồng Quest giữ cả tay/kẹp, bắt buộc thả grip
   trước khi nhận lệnh lại. Trigger chỉ hoạt động sau khi input mới và grip
   đã được thả ít nhất một lần, tránh tự đóng/mở khi app mới kết nối.
@@ -181,11 +183,13 @@ Không cần sửa `teleop.yaml` hoặc cài lại APK để thử preview xoay.
 
 ## Thử backend FRAX cho Quest
 
-`ik_backend:=frax` chọn bộ giải QP của FRAX cho sáu khớp tay trong
+`ik_backend:=frax` là tùy chọn (mặc định là `pinocchio`) chọn bộ giải QP của FRAX cho sáu khớp tay trong
 `quest_hardware.launch.py`. Node ROS 2 Humble dùng Python hệ thống và gửi yêu
 cầu đến tiến trình FRAX bằng Python riêng. FRAX chạy trên CPU và khởi động
 trước khi node nhận teleop. Khi tiến trình lỗi hoặc quá thời gian, node báo
-`IK_BACKEND_ERROR` và chốt giữ theo encoder.
+`IK_BACKEND_ERROR` và chốt giữ theo encoder. Nếu chọn `ik_backend:=frax` thủ
+công, nên đặt `rate_hz: 50.0` trong `config/teleop.yaml` cho đến khi timeout 15 ms, latch `IK_BACKEND_ERROR`
+và ngân sách fallback 5x của FRAX được xử lý riêng.
 
 Nếu cần dựng lại môi trường FRAX, dùng Python 3.11 trở lên. Trên máy có
 Miniforge với Python 3.12 của môi trường `lerobot`, dùng đường dẫn đầy đủ

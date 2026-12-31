@@ -1,7 +1,12 @@
 # Joint-position teleop; motor velocity limits remain in hardware/config/motors.yaml.
-rate_hz: 50.0
+rate_hz: 100.0
 input_timeout_s: 0.5
 command_timeout_s: 0.1
 soft_margin_rad: 0.02
-acceleration_rad_s2: 0.5
-gripper_acceleration_m_s2: 0.03
+# TeleopPolicy motion-shaping limits (single comfortable smoothing stage).
+acceleration_rad_s2: 4.0
+gripper_acceleration_m_s2: 0.3
+# Independent PositionStreamController safety ceiling, matching leader_hardware.launch.py.
+# Kept above node shaping so the controller does not cascade double braking lag.
+controller_acceleration_rad_s2: 15.0
+controller_gripper_acceleration_m_s2: 0.8

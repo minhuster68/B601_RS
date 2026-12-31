@@ -35,6 +35,7 @@ def run(mode, domain, rotation='fixed', ik_backend='pinocchio'):
     rclpy.init(); node = rclpy.create_node('mock_quest_test')
     actual, target, statuses = {}, {}, []
     target_poses = []
+    target_timestamps = []
     diagnostics = []
     node.create_subscription(String, '/quest/teleop_diagnostics', lambda m: diagnostics.append(json.loads(m.data)), 10)
     node.create_subscription(PoseStamped, '/quest/target_pose', lambda m: target_poses.append(m), 10)
@@ -42,6 +43,7 @@ def run(mode, domain, rotation='fixed', ik_backend='pinocchio'):
     tf_listener = TransformListener(tf_buffer, node)
     node.create_subscription(JointState, '/joint_states', lambda m: actual.update(zip(m.name, m.position)), 10)
     node.create_subscription(JointState, '/quest/target_joint_states', lambda m: target.update(zip(m.name,m.position)), 10)
+    node.create_subscription(JointState, '/quest/target_joint_states', lambda _m: target_timestamps.append(time.monotonic()), 50)
     node.create_subscription(String, '/quest/teleop_status', lambda m: statuses.append(m.data), 10)
     pose = node.create_publisher(Odometry, '/right_controller_odom', 1)
     grip = node.create_publisher(Bool, '/right_grip_button_state', 1)
@@ -64,6 +66,7 @@ def run(mode, domain, rotation='fixed', ik_backend='pinocchio'):
             pump(.1)
             if time.monotonic()>deadline: raise RuntimeError(logpath.read_text()[-3500:])
         pump(1.)
+        assert f'Quest IK backend: {ik_backend}' in logpath.read_text(), logpath.read_text()[-2000:]
         rviz = yaml.safe_load((Path(get_package_share_directory('rebot_arm_teleop_quest')) / 'config/quest_preview.rviz').read_text())
         ghost = next(d for d in rviz['Visualization Manager']['Displays'] if d['Name']=='Target robot (preview)')
         # RViz appends its own slash. Match the actual TF lookup it performs.
@@ -82,9 +85,39 @@ def run(mode, domain, rotation='fixed', ik_backend='pinocchio'):
             assert node.count_publishers('/quest_joint_controller/commands')==1
             assert np.linalg.norm(vector(actual)[:6]-start_actual[:6])>.005
             assert vector(actual)[6]>.005
+            # Measure /quest/target_joint_states rate and dynamic tracking during a smooth ramp.
+            drain_until = time.monotonic() + .2
+            while time.monotonic() < drain_until:
+                rclpy.spin_once(node, timeout_sec=.001)
+            target_timestamps.clear()
+            start_measure_actual = vector(actual).copy()
+            max_track_err = 0.
+            measure_start = time.monotonic()
+            next_pub = measure_start
+            while time.monotonic() - measure_start < 1.0:
+                now = time.monotonic()
+                if now >= next_pub:
+                    frac = min(1., (now - measure_start) / 1.0)
+                    hand_x = -.01 - .03 * frac
+                    msg = Odometry(); msg.header.frame_id = 'quest'; msg.pose.pose.position.x = hand_x
+                    msg.pose.pose.orientation.w = 1.; pose.publish(msg)
+                    grip.publish(Bool(data=True)); trigger.publish(Bool(data=True)); a_button.publish(Bool(data=False))
+                    next_pub = now + .01
+                rclpy.spin_once(node, timeout_sec=.002)
+                max_track_err = max(max_track_err, float(np.max(np.abs(vector(actual)[:6] - vector(target)[:6]))))
+            assert len(target_timestamps) >= 10, f'Too few target samples: {len(target_timestamps)}'
+            elapsed = target_timestamps[-1] - target_timestamps[0]
+            rate_hz = (len(target_timestamps) - 1) / elapsed
+            assert 80. <= rate_hz <= 120., f'Expected /quest/target_joint_states ~100 Hz, got {rate_hz:.1f} Hz'
+            moved = float(np.linalg.norm(vector(actual)[:6] - start_measure_actual[:6]))
+            assert moved > .005, f'Expected arm motion during ramp, moved only {moved:.4f} rad'
+            assert max_track_err < .02, f'Expected tight dynamic tracking (<0.02 rad), got {max_track_err:.4f} rad'
+            print(f'PASS {mode} rotation={rotation}: /quest/target_joint_states rate={rate_hz:.1f} Hz, ramp moved={moved:.3f} rad, max_err={max_track_err:.4f} rad', flush=True)
+            if rotation == 'rpy':
+                pump(.4, hand=-.04, pressed=True, opened=True)
         if rotation == 'rpy':
             before = target_poses[-1].pose
-            pump(2., hand=-.01, pressed=True, opened=True, yaw=.05)
+            pump(2., hand=(-.04 if mode == 'control' else -.01), pressed=True, opened=True, yaw=.05)
             after = target_poses[-1].pose
             def matrix(orientation):
                 return pin.Quaternion(np.array([orientation.x,orientation.y,orientation.z,orientation.w])).toRotationMatrix()
@@ -116,6 +149,10 @@ def run(mode, domain, rotation='fixed', ik_backend='pinocchio'):
                 pump(.2)
                 if time.monotonic() > deadline:
                     raise AssertionError(('Home did not finish', statuses[-20:], actual))
+            # Drain any target/actual messages already queued behind HOME_REACHED at 100 Hz.
+            drain_until = time.monotonic() + .15
+            while time.monotonic() < drain_until:
+                rclpy.spin_once(node, timeout_sec=.001)
             np.testing.assert_allclose(vector(target), 0., atol=1e-6)
             if mode == 'control':
                 np.testing.assert_allclose(vector(actual)[:6], 0., atol=.005)

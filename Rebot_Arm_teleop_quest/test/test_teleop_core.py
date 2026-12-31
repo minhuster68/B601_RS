@@ -449,3 +449,195 @@ def test_loop_delay_diagnostic_can_be_serialized_when_period_invalid(kin):
     assert t.diagnostic['reason']=='LOOP_DELAY'
     assert t.diagnostic['period_s'] is None
     json.dumps(t.diagnostic,allow_nan=False)
+
+
+def _step_position_stream_controller(held, speed, target, dt, lower, upper, velocity, acceleration):
+    """Mirror of PositionStreamController::update() braking-distance limiter."""
+    delta = target - held
+    bound = np.minimum(velocity, np.sqrt(2. * acceleration * np.abs(delta)))
+    wanted = np.clip(delta / dt, -bound, bound)
+    speed = np.clip(wanted, speed - acceleration * dt, speed + acceleration * dt)
+    nxt = held + speed * dt
+    crossed = (target - held) * (target - nxt) <= 0
+    nxt[crossed] = target[crossed]
+    speed[crossed] = 0.
+    return np.clip(nxt, lower, upper), speed
+
+
+def test_kinematics_warmup_leaves_no_stale_diagnostic(kin):
+    assert kin.last_ik_diagnostic is None
+
+
+def test_frax_kinematics_init_does_not_call_subclass_solve(monkeypatch):
+    import subprocess
+    from frax_kinematics import FraxKinematics
+
+    class DummyProcess:
+        def __init__(self, *args, **kwargs):
+            pass
+
+    monkeypatch.setattr(subprocess, 'Popen', lambda *args, **kwargs: DummyProcess())
+    monkeypatch.setattr(FraxKinematics, 'exchange', lambda self, req, timeout: {'ready': True})
+
+    def fail_solve(self, *args, **kwargs):
+        raise AssertionError('FraxKinematics.solve must not be called during Kinematics.__init__')
+
+    monkeypatch.setattr(FraxKinematics, 'solve', fail_solve)
+    root = PACKAGE.parent
+    motors = yaml.safe_load((root / 'Rebot_Arm_hardware/config/motors.yaml').read_text())
+    fk = FraxKinematics(root / 'Rebot_Arm_description/RS_description/urdf/ReBot_Arm_RS.urdf',
+                        motors, '/mock/python')
+    assert fk.worker_error is None
+    assert fk.last_ik_diagnostic is None
+
+
+def test_command_seeded_ik_ignores_lagging_feedback_and_keeps_boundary_and_guard(kin, monkeypatch):
+    t = TeleopPolicy(kin, live=True, acceleration=4., gripper_acceleration=.3)
+    q0 = measured()
+    feed(t, q0, 0.)
+    feed(t, q0, .01, grip=True)
+    # Advance command without updating measured (simulating lagging encoder feedback).
+    t.command[0] += .05
+    expected_seed = t.command.copy()
+    seeds = []
+    real_solve = kin.solve
+
+    def spy_solve(position, rotation, seed, margin=.02):
+        seeds.append(seed.copy())
+        return real_solve(position, rotation, seed, margin)
+
+    monkeypatch.setattr(kin, 'solve', spy_solve)
+    feed(t, q0, .02, hand=(-.01, 0., 0.), grip=True)
+    t.tick(.02, .01)
+    assert seeds
+    np.testing.assert_allclose(seeds[0], expected_seed)
+    assert not np.allclose(seeds[0], q0)
+    # Fallback solves must also be seeded from pre-tick self.command, not lagging q0.
+    seeds.clear()
+    feed(t, q0, .03, hand=(-10., 0., 0.), grip=True)
+    expected_fallback_seed = t.command.copy()
+    assert not np.allclose(expected_fallback_seed, q0)
+    t.tick(.03, .01)
+    assert len(seeds) >= 2
+    for seed in seeds:
+        np.testing.assert_allclose(seed, expected_fallback_seed)
+    # Boundary-start non-jump on clutch still holds when starting at a hard limit.
+    q_lim = q0.copy(); q_lim[0] = kin.lower[0]
+    p_lim, r_lim = kin.fk(q_lim)
+    t_lim = TeleopPolicy(kin, live=True, acceleration=4., gripper_acceleration=.3)
+    feed(t_lim, q_lim, 0.)
+    feed(t_lim, q_lim, .01, grip=True)
+    np.testing.assert_allclose(t_lim.command, q_lim)
+    np.testing.assert_allclose(kin.solve(p_lim, r_lim, t_lim.command), q_lim)
+    # TRACKING_GUARD still disarms when |command - measured| > 0.5 * tracking.
+    t.command[0] = q0[0] + .6 * kin.tracking[0]
+    feed(t, q0, .04, grip=True)
+    t.tick(.04, .01)
+    assert t.status == 'TRACKING_GUARD' and t.need_release
+
+
+def test_decoupled_node_and_controller_latency_bounds(kin):
+    dt = .01
+    node_accel = np.array([4.] * 6 + [.3])
+    ctrl_accel = np.array([15.] * 6 + [.8])
+    cfg = yaml.safe_load((PACKAGE / 'config/teleop.yaml').read_text())
+    assert cfg['rate_hz'] == 100.
+    assert cfg['acceleration_rad_s2'] == 4.
+    assert cfg['gripper_acceleration_m_s2'] == .3
+    assert cfg['controller_acceleration_rad_s2'] == 15.
+    assert cfg['controller_gripper_acceleration_m_s2'] == .8
+
+    # 1. 0.5 rad/s ramp steady-state lag < 0.10 s.
+    rate = .5
+    q_n, v_n = 0., 0.
+    q_c, v_c = 0., 0.
+    vel_lim = kin.velocity[0]
+    for step in range(1, 201):
+        target = rate * step * dt
+        q_n_arr, v_n_arr = _step_position_stream_controller(
+            np.array([q_n]), np.array([v_n]), np.array([target]), dt,
+            np.array([-10.]), np.array([10.]), np.array([vel_lim]), np.array([node_accel[0]]))
+        q_n, v_n = float(q_n_arr[0]), float(v_n_arr[0])
+        q_c_arr, v_c_arr = _step_position_stream_controller(
+            np.array([q_c]), np.array([v_c]), np.array([q_n]), dt,
+            np.array([-10.]), np.array([10.]), np.array([vel_lim]), np.array([ctrl_accel[0]]))
+        q_c, v_c = float(q_c_arr[0]), float(v_c_arr[0])
+        assert abs(v_c) <= vel_lim + 1e-12
+    ramp_lag_s = (rate * 200 * dt - q_c) / rate
+    assert ramp_lag_s < .10, f'0.5 rad/s ramp lag too high: {ramp_lag_s:.4f} s'
+
+    # 2. 0.30 rad step: t90 < 0.50 s, zero overshoot.
+    target = .30
+    q_n, v_n, q_c, v_c = 0., 0., 0., 0.
+    t90 = None
+    for step in range(1, 201):
+        q_n_arr, v_n_arr = _step_position_stream_controller(
+            np.array([q_n]), np.array([v_n]), np.array([target]), dt,
+            np.array([-10.]), np.array([10.]), np.array([vel_lim]), np.array([node_accel[0]]))
+        q_n, v_n = float(q_n_arr[0]), float(v_n_arr[0])
+        q_c_arr, v_c_arr = _step_position_stream_controller(
+            np.array([q_c]), np.array([v_c]), np.array([q_n]), dt,
+            np.array([-10.]), np.array([10.]), np.array([vel_lim]), np.array([ctrl_accel[0]]))
+        q_c, v_c = float(q_c_arr[0]), float(v_c_arr[0])
+        assert q_c <= target + 1e-12, f'Overshoot detected: {q_c}'
+        if t90 is None and q_c >= .9 * target:
+            t90 = step * dt
+    assert t90 is not None and t90 < .50, f'0.30 rad step t90 too high: {t90}'
+
+    # 3. Compliant gripper 0 -> 0.04 m: t90 < 1.0 s, zero overshoot (10 ms encoder lag).
+    policy = TeleopPolicy(kin, live=True, acceleration=4., gripper_acceleration=.3, compliant_gripper=True)
+    q_meas = np.zeros(7)
+    feed(policy, q_meas, 0., trigger=False)
+    feed(policy, q_meas, dt, trigger=False)
+    q_c = q_meas.copy(); v_c = np.zeros(7)
+    prev_c = q_c.copy()
+    g_t90 = None
+    for step in range(2, 202):
+        now = step * dt
+        feed(policy, prev_c, now, trigger=True)
+        cmd = policy.tick(now, dt)
+        prev_c = q_c.copy()
+        q_c, v_c = _step_position_stream_controller(
+            q_c, v_c, cmd, dt, kin.lower, kin.upper, kin.velocity, ctrl_accel)
+        assert q_c[6] <= .04 + 1e-12, f'Gripper overshoot: {q_c[6]}'
+        assert abs(v_c[6]) <= kin.velocity[6] + 1e-12
+        if g_t90 is None and q_c[6] >= .9 * .04:
+            g_t90 = (step - 1) * dt
+    assert g_t90 is not None and g_t90 < 1.0, f'Compliant gripper t90 too high: {g_t90}'
+
+
+def test_launch_tuning_validation_and_defaults():
+    import runpy
+    launch_mod = runpy.run_path(str(PACKAGE / 'launch/quest_hardware.launch.py'))
+    validate = launch_mod['_validate_tuning']
+    base = yaml.safe_load((PACKAGE / 'config/teleop.yaml').read_text())
+    validate(base)
+    for bad_mapping in (None, [], 'bad', 42):
+        with pytest.raises(ValueError):
+            validate(bad_mapping)
+    for bad_rate in (9.9, 100.1):
+        with pytest.raises(ValueError):
+            validate(dict(base, rate_hz=bad_rate))
+    bad_arm = dict(base, controller_acceleration_rad_s2=base['acceleration_rad_s2'] - .1)
+    with pytest.raises(ValueError):
+        validate(bad_arm)
+    bad_grip = dict(base, controller_gripper_acceleration_m_s2=base['gripper_acceleration_m_s2'] - .01)
+    with pytest.raises(ValueError):
+        validate(bad_grip)
+    for key in ('rate_hz', 'input_timeout_s', 'command_timeout_s', 'soft_margin_rad',
+                'acceleration_rad_s2', 'gripper_acceleration_m_s2',
+                'controller_acceleration_rad_s2', 'controller_gripper_acceleration_m_s2'):
+        for bad_val in (0, -1., float('nan'), float('inf'), True, '4.0'):
+            with pytest.raises(ValueError):
+                validate(dict(base, **{key: bad_val}))
+        missing = dict(base)
+        missing.pop(key)
+        with pytest.raises(ValueError):
+            validate(missing)
+    ld = launch_mod['generate_launch_description']()
+    defaults = {}
+    for entity in ld.entities:
+        if hasattr(entity, 'name') and entity.default_value:
+            defaults[entity.name] = entity.default_value[0].text
+    assert defaults['ik_backend'] == 'pinocchio'
+    assert defaults['mode'] == 'preview'

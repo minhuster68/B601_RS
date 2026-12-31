@@ -3,7 +3,13 @@
 import time
 import signal
 import json
+import site
+import sys
 from pathlib import Path
+
+# ROS Humble's Pinocchio is compiled against system NumPy 1.x; ignore ~/.local user site (e.g. NumPy 2.x).
+_user_site = site.getusersitepackages()
+sys.path = [p for p in sys.path if p != _user_site]
 
 import numpy as np
 import pinocchio as pin
@@ -35,11 +41,11 @@ class QuestHardware(Node):
         motors = yaml.safe_load(Path(param('motors_file', str(hardware / 'config/motors.yaml'))).read_text())
         urdf = description / 'urdf/ReBot_Arm_RS.urdf'
         self.live = param('publish_commands', False)
-        self.rate = param('rate_hz', 50.)
+        self.rate = param('rate_hz', 100.)
         if not 10 <= self.rate <= 100:
             raise ValueError('rate_hz must be in [10,100]')
         rotation_mode = param('rotation_mode', 'fixed')
-        ik_backend = param('ik_backend', 'frax')
+        ik_backend = param('ik_backend', 'pinocchio')
         frax_python = param('frax_python', str(Path.home() / '.local/share/b601_rs/frax-ik/bin/python'))
         if ik_backend == 'frax':
             self.get_logger().info('Compiling the FRAX IK solver in its Python environment.')
@@ -50,8 +56,8 @@ class QuestHardware(Node):
             raise ValueError(f'Unknown Quest IK backend: {ik_backend}')
         self.policy = TeleopPolicy(self.kin, timeout=param('input_timeout_s', .3),
             feedback_timeout=motors['feedback_timeout_s'], live=self.live,
-            acceleration=param('acceleration_rad_s2', .5),
-            gripper_acceleration=param('gripper_acceleration_m_s2', .03),
+            acceleration=param('acceleration_rad_s2', 4.),
+            gripper_acceleration=param('gripper_acceleration_m_s2', .3),
             margin=param('soft_margin_rad', .02), rotation_mode=rotation_mode,
             compliant_gripper=self.live and motors.get('control_mode') == 'mit')
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,

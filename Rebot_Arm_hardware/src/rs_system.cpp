@@ -683,7 +683,9 @@ hardware_interface::return_type RSSystem::read(const rclcpp::Time &, const rclcp
   if (!bus_ || faulted_) {return hardware_interface::return_type::ERROR;}
   try {
     receive();
-    if (std::chrono::duration<double>(now() - last_poll_).count() >= poll_period_) {
+    // Allow a 20% jitter margin so a poll_rate_hz matching update_rate (e.g. 100 Hz)
+    // does not skip cycles on normal timer jitter; 50 Hz at 100 Hz still polls every 2nd tick.
+    if (std::chrono::duration<double>(now() - last_poll_).count() >= 0.8 * poll_period_) {
       query_states();
       receive();
     }

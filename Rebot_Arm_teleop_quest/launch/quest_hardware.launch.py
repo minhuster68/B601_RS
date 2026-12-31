@@ -1,4 +1,5 @@
 """Encoder-based Quest teleop. Default preview has NO command interfaces."""
+import math
 from pathlib import Path
 import runpy
 import xml.etree.ElementTree as ET
@@ -11,6 +12,46 @@ from launch_ros.actions import Node
 import yaml
 
 
+_TUNING_KEYS = (
+    'rate_hz',
+    'input_timeout_s',
+    'command_timeout_s',
+    'soft_margin_rad',
+    'acceleration_rad_s2',
+    'gripper_acceleration_m_s2',
+    'controller_acceleration_rad_s2',
+    'controller_gripper_acceleration_m_s2',
+)
+_CONTROLLER_ONLY_KEYS = {
+    'command_timeout_s',
+    'controller_acceleration_rad_s2',
+    'controller_gripper_acceleration_m_s2',
+}
+
+
+def _validate_tuning(tuning):
+    if not isinstance(tuning, dict):
+        raise ValueError(f'Teleop tuning must be a mapping, got {type(tuning).__name__}')
+    for key in _TUNING_KEYS:
+        if key not in tuning:
+            raise ValueError(f'Missing teleop tuning parameter: {key}')
+        val = tuning[key]
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0:
+            raise ValueError(f'Teleop tuning parameter {key} must be finite and positive, got {val!r}')
+    if not 10 <= tuning['rate_hz'] <= 100:
+        raise ValueError(f"rate_hz must be in [10, 100], got {tuning['rate_hz']}")
+    if tuning['controller_acceleration_rad_s2'] < tuning['acceleration_rad_s2']:
+        raise ValueError(
+            f"controller_acceleration_rad_s2 ({tuning['controller_acceleration_rad_s2']}) "
+            f"must be >= acceleration_rad_s2 ({tuning['acceleration_rad_s2']})"
+        )
+    if tuning['controller_gripper_acceleration_m_s2'] < tuning['gripper_acceleration_m_s2']:
+        raise ValueError(
+            f"controller_gripper_acceleration_m_s2 ({tuning['controller_gripper_acceleration_m_s2']}) "
+            f"must be >= gripper_acceleration_m_s2 ({tuning['gripper_acceleration_m_s2']})"
+        )
+
+
 def _setup(context):
     def value(name):
         return LaunchConfiguration(name).perform(context)
@@ -20,6 +61,7 @@ def _setup(context):
     motors_file = str(Path(value('motors_file')).expanduser())
     motors = yaml.safe_load(Path(motors_file).read_text())
     tuning = yaml.safe_load((share / 'config/teleop.yaml').read_text())
+    _validate_tuning(tuning)
     preview = value('mode') == 'preview'
     rotation = value('rotation')
     ik_backend = value('ik_backend')
@@ -64,7 +106,10 @@ def _setup(context):
         'controller_manager': {'ros__parameters': controller_config},
         'quest_joint_controller': {'ros__parameters': {
             'joints': names, 'lower': lower, 'upper': upper, 'max_velocity': velocity,
-            'max_acceleration': [tuning['acceleration_rad_s2']] * 6 + [tuning['gripper_acceleration_m_s2']],
+            'max_acceleration': (
+                [tuning['controller_acceleration_rad_s2']] * 6
+                + [tuning['controller_gripper_acceleration_m_s2']]
+            ),
             'command_timeout_s': tuning['command_timeout_s'],
         }},
     }
@@ -84,7 +129,8 @@ def _setup(context):
         actions.append(Node(package='ros_tcp_endpoint', executable='default_server_endpoint', output='screen',
                             parameters=[{'ROS_IP': '0.0.0.0', 'ROS_TCP_PORT': 10000}]))
     actions.append(Node(package='rebot_arm_teleop_quest', executable='quest_hardware.py', output='screen',
-        parameters=[{**{k: v for k, v in tuning.items() if k != 'command_timeout_s'},
+        additional_env={'PYTHONNOUSERSITE': '1'},
+        parameters=[{**{k: v for k, v in tuning.items() if k not in _CONTROLLER_ONLY_KEYS},
                      'motors_file': motors_file, 'publish_commands': not preview,
                      'rotation_mode': rotation, 'ik_backend': ik_backend,
                      'frax_python': str(frax_python)}]))
@@ -111,7 +157,7 @@ def generate_launch_description():
         DeclareLaunchArgument('mode', default_value='preview', choices=['preview', 'control']),
         DeclareLaunchArgument('rotation', default_value='fixed', choices=['fixed', 'rpy'],
                               description='fixed: XYZ; rpy: XYZ + relative orientation'),
-        DeclareLaunchArgument('ik_backend', default_value='frax', choices=['pinocchio', 'frax']),
+        DeclareLaunchArgument('ik_backend', default_value='pinocchio', choices=['pinocchio', 'frax']),
         DeclareLaunchArgument('frax_python', default_value=str(Path.home() / '.local/share/b601_rs/frax-ik/bin/python'),
                               description='Python executable in the FRAX environment.'),
         DeclareLaunchArgument('motors_file', default_value=str(hardware / 'config/motors.yaml')),
