@@ -160,14 +160,35 @@ def test_static_safety_and_pins():
     assert "cam_ext" in full_text and "cam_wrist" in full_text
     assert "camera1" in full_text and "camera2" in full_text
 
-    # M6: Cell 1 must NOT import torch or numpy before Cell 4 installs lerobot.
-    cell1_tree = ast.parse(cells_by_id["cell-1-gpu-check"])
-    for node in ast.walk(cell1_tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                assert alias.name.split(".")[0] not in ("torch", "numpy")
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            assert node.module.split(".")[0] not in ("torch", "numpy")
+    # M6: Cell 1, Cell 4, Cell 5, and Cell 7 must NOT import torch, numpy, or lerobot
+    # in the notebook kernel (Cell 5 must also not import matplotlib).
+    def _all_imports(cell_src: str) -> set[str]:
+        tree = ast.parse(cell_src)
+        mods: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    mods.add(alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                mods.add(node.module.split(".")[0])
+        return mods
+
+    for cid, forbidden in (
+        ("cell-1-gpu-check", {"torch", "numpy"}),
+        ("cell-4-install-lerobot", {"torch", "numpy", "lerobot"}),
+        ("cell-5-preview-dataset", {"matplotlib", "numpy", "torch", "lerobot"}),
+        ("cell-7-verify-and-export", {"torch", "numpy", "lerobot"}),
+    ):
+        found = _all_imports(cells_by_id[cid]) & forbidden
+        assert not found, f"{cid} must not import {sorted(found)} in notebook kernel"
+
+    # Embedded subprocess scripts must parse cleanly as valid Python.
+    c4_ns = _load_cell_helpers("cell-4-install-lerobot", {"_B601_RUN_INSTALL": False})
+    c5_ns = _load_cell_helpers("cell-5-preview-dataset", {"_B601_RUN_PREVIEW": False})
+    c7_ns = _load_cell_helpers("cell-7-verify-and-export", {"_B601_RUN_EXPORT": False})
+    ast.parse(c4_ns["_VERIFY_INSTALL_SCRIPT"], filename="_VERIFY_INSTALL_SCRIPT")
+    ast.parse(c5_ns["_PREVIEW_SCRIPT"], filename="_PREVIEW_SCRIPT")
+    ast.parse(c7_ns["_VERIFY_CKPT_SCRIPT"], filename="_VERIFY_CKPT_SCRIPT")
 
     # M3, m7, m11: lock, process-group cleanup, and TQDM_DISABLE.
     cell6_src = cells_by_id["cell-6-train-helpers-and-run"]
@@ -197,6 +218,219 @@ def test_static_safety_and_pins():
     # N12: Cell 8 checklist mentions processor safetensors.
     assert "policy_preprocessor_step_*.safetensors" in cells_by_id["cell-8-disconnect-reminder"]
     assert "policy_postprocessor_step_*.safetensors" in cells_by_id["cell-8-disconnect-reminder"]
+
+
+def test_cell4_preloaded_change_does_not_raise_restart(monkeypatch, capsys):
+    import subprocess
+    import types
+
+    ns = _load_cell_helpers(
+        "cell-4-install-lerobot",
+        {
+            "_B601_RUN_INSTALL": False,
+            "POLICY_TYPE": "diffusion",
+            "LEROBOT_GIT_REF": "d490e472",
+            "ENABLE_WANDB": False,
+        },
+    )
+
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    monkeypatch.setitem(sys.modules, "numpy", types.SimpleNamespace(__version__="2.4.0"))
+
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        if len(cmd) >= 3 and cmd[1] == "-c" and "importlib.metadata" in cmd[2]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps({"torch": "2.7.0", "numpy": "2.2.6"}) + "\n"
+            )
+        if len(cmd) == 3 and cmd[1] == "-c" and cmd[2] == ns["_VERIFY_INSTALL_SCRIPT"]:
+            assert kwargs.get("stdout") == subprocess.PIPE
+            assert kwargs.get("stderr") == subprocess.STDOUT
+            assert kwargs.get("text") is True
+            return subprocess.CompletedProcess(cmd, 0, stdout="lerobot version : 0.7.1\n")
+        if cmd == ["lerobot-train", "--help"]:
+            assert kwargs.get("stdout") == subprocess.PIPE
+            assert kwargs.get("stderr") == subprocess.STDOUT
+            assert kwargs.get("text") is True
+            return subprocess.CompletedProcess(cmd, 0, stdout="usage: lerobot-train\n")
+        return subprocess.CompletedProcess(cmd, 0, stdout="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    ns["_install_and_verify"]()
+    out = capsys.readouterr().out
+
+    assert ns["PRELOADED_PKG_CHANGED"] == {"numpy": ("2.4.0", "2.2.6")}
+    assert "KHÔNG cần Restart session" in out
+    assert "lerobot version : 0.7.1" in out
+    assert any(
+        cmd[1:4] == ["-m", "pip", "install"]
+        and "lerobot[training,diffusion] @ git+https://github.com/Seeed-Projects/lerobot.git@d490e472" in cmd
+        for cmd in calls
+    )
+    assert any(
+        len(cmd) == 3 and cmd[1] == "-c" and cmd[2] == ns["_VERIFY_INSTALL_SCRIPT"]
+        for cmd in calls
+    )
+    assert any(cmd == ["lerobot-train", "--help"] for cmd in calls)
+
+    # Re-running Cell 4 when no new changes occur must preserve prior PRELOADED_PKG_CHANGED.
+    monkeypatch.setitem(sys.modules, "numpy", types.SimpleNamespace(__version__="2.2.6"))
+    ns_rerun = _load_cell_helpers(
+        "cell-4-install-lerobot",
+        {
+            "_B601_RUN_INSTALL": False,
+            "POLICY_TYPE": "diffusion",
+            "LEROBOT_GIT_REF": "d490e472",
+            "ENABLE_WANDB": False,
+            "PRELOADED_PKG_CHANGED": ns["PRELOADED_PKG_CHANGED"],
+        },
+    )
+    assert ns_rerun["PRELOADED_PKG_CHANGED"] == {"numpy": ("2.4.0", "2.2.6")}
+    ns_rerun["_install_and_verify"]()
+    assert ns_rerun["PRELOADED_PKG_CHANGED"] == {"numpy": ("2.4.0", "2.2.6")}
+
+    # On non-zero exit from lerobot-train --help, captured output is printed before raising.
+    def _fake_help_fail(cmd, **kwargs):
+        if len(cmd) >= 3 and cmd[1] == "-c" and "importlib.metadata" in cmd[2]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps({"torch": "2.7.0", "numpy": "2.2.6"}) + "\n"
+            )
+        if cmd == ["lerobot-train", "--help"]:
+            return subprocess.CompletedProcess(cmd, 2, stdout="cli help boom\n")
+        return subprocess.CompletedProcess(cmd, 0, stdout="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_help_fail)
+    with pytest.raises(subprocess.CalledProcessError):
+        ns_rerun["_install_and_verify"]()
+    assert "cli help boom" in capsys.readouterr().out
+
+
+def test_cell5_and_cell7_subprocess_helpers(tmp_path: Path, monkeypatch, capsys):
+    import subprocess
+
+    c5_ns = _load_cell_helpers("cell-5-preview-dataset", {"_B601_RUN_PREVIEW": False})
+    c7_ns = _load_cell_helpers("cell-7-verify-and-export", {"_B601_RUN_EXPORT": False})
+
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        assert kwargs.get("stdout") == subprocess.PIPE
+        assert kwargs.get("stderr") == subprocess.STDOUT
+        assert kwargs.get("text") is True
+        return subprocess.CompletedProcess(cmd, 0, stdout=f"ok:{cmd[3] if len(cmd) > 3 else ''}\n")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    repo_id = "local/b601_test'; import os; #"
+    dataset_dir = tmp_path / "ds 'quote'"
+    dataset_dir_name = "ds_name_unique_token"
+    preview_png = tmp_path / "nested" / "dir" / "preview.png"
+    assert not preview_png.parent.exists()
+    result_path = c5_ns["run_dataset_preview"](repo_id, dataset_dir, dataset_dir_name, preview_png)
+    assert preview_png.parent.is_dir()
+    assert result_path == preview_png
+    assert f"ok:{repo_id}" in capsys.readouterr().out
+    assert len(calls) == 1
+    cmd5 = calls[0]
+    assert cmd5[0] == sys.executable
+    assert cmd5[1] == "-c"
+    assert cmd5[2] == c5_ns["_PREVIEW_SCRIPT"]
+    assert cmd5[3:] == [repo_id, str(dataset_dir), dataset_dir_name, str(preview_png)]
+    for val in (repo_id, str(dataset_dir), dataset_dir_name, str(preview_png)):
+        assert val not in cmd5[2]
+
+    pretrained_dir = tmp_path / "ckpt_010000" / "pretrained_model"
+    c7_ns["verify_checkpoint_in_subprocess"](pretrained_dir)
+    assert f"ok:{pretrained_dir}" in capsys.readouterr().out
+    assert len(calls) == 2
+    cmd7 = calls[1]
+    assert cmd7[0] == sys.executable
+    assert cmd7[1] == "-c"
+    assert cmd7[2] == c7_ns["_VERIFY_CKPT_SCRIPT"]
+    assert cmd7[3:] == [str(pretrained_dir)]
+    assert str(pretrained_dir) not in cmd7[2]
+
+    # Non-zero exits print captured output before raising CalledProcessError.
+    def _fake_fail(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 1, stdout="subproc error detail\n")
+
+    monkeypatch.setattr(subprocess, "run", _fake_fail)
+    with pytest.raises(subprocess.CalledProcessError):
+        c5_ns["run_dataset_preview"](repo_id, dataset_dir, dataset_dir_name, preview_png)
+    assert "subproc error detail" in capsys.readouterr().out
+    with pytest.raises(subprocess.CalledProcessError):
+        c7_ns["verify_checkpoint_in_subprocess"](pretrained_dir)
+    assert "subproc error detail" in capsys.readouterr().out
+
+
+def test_cell6_detect_cuda_capability_subprocess_when_pkg_changed(monkeypatch):
+    import subprocess
+    import types
+
+    calls: list[list[str]] = []
+    stdout_payload = "[8, 0]\n"
+
+    def _fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout=stdout_payload)
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    # When torch changed on disk, use subprocess and never touch in-kernel torch.
+    ns_changed = _load_cell_helpers(
+        "cell-6-train-helpers-and-run",
+        {
+            "_B601_RUN_TRAINING": False,
+            "PRELOADED_PKG_CHANGED": {"torch": ("2.6.0", "2.7.0")},
+        },
+    )
+    assert ns_changed["_detect_cuda_capability"]() == (8, "8.0")
+    assert len(calls) == 1
+    assert calls[0][0] == sys.executable
+    assert calls[0][1] == "-c"
+
+    # When numpy (not torch) changed on disk, also route to subprocess.
+    calls.clear()
+    ns_numpy = _load_cell_helpers(
+        "cell-6-train-helpers-and-run",
+        {
+            "_B601_RUN_TRAINING": False,
+            "PRELOADED_PKG_CHANGED": {"numpy": ("2.4.0", "2.2.6")},
+        },
+    )
+    assert ns_numpy["_detect_cuda_capability"]() == (8, "8.0")
+    assert len(calls) == 1
+
+    # "null" -> (None, "unavailable")
+    stdout_payload = "null\n"
+    assert ns_numpy["_detect_cuda_capability"]() == (None, "unavailable")
+
+    # Stray warning line before JSON parses cleanly from the last non-empty line.
+    stdout_payload = "UserWarning: some noisy import warning\n[8, 0]\n\n"
+    assert ns_numpy["_detect_cuda_capability"]() == (8, "8.0")
+
+    # When PRELOADED_PKG_CHANGED is empty, use in-kernel torch without subprocess.
+    class _FakeCuda:
+        @staticmethod
+        def is_available() -> bool:
+            return True
+
+        @staticmethod
+        def get_device_capability(_idx: int) -> tuple[int, int]:
+            return (8, 9)
+
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(cuda=_FakeCuda()))
+    calls.clear()
+    ns_clean = _load_cell_helpers(
+        "cell-6-train-helpers-and-run",
+        {"_B601_RUN_TRAINING": False, "PRELOADED_PKG_CHANGED": {}},
+    )
+    assert ns_clean["_detect_cuda_capability"]() == (8, "8.9")
+    assert calls == []
 
 
 def test_validate_safe_name():
