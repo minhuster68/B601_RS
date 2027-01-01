@@ -1602,6 +1602,9 @@ def test_cell2_config_warnings(capsys):
     assert "chỉ áp dụng cho ACT" in xvla_out
     assert "khi chạy X-VLA." in xvla_out
     assert "Cấu hình hợp lệ!" in xvla_out
+    auto_dc_out = _run_cell2(AUTO_DISCONNECT_RUNTIME=True)
+    assert "AUTO_DISCONNECT_RUNTIME: True" in auto_dc_out
+    assert "Cấu hình hợp lệ!" in auto_dc_out
     for bad_xvla in (
         {"XVLA_BASE_PATH": " "},
         {"XVLA_ACTION_MODE": "joint"},
@@ -1614,6 +1617,61 @@ def test_cell2_config_warnings(capsys):
     ):
         with pytest.raises(AssertionError):
             _run_cell2(POLICY_TYPE="xvla", **bad_xvla)
+
+
+def test_cell7_maybe_disconnect_runtime(monkeypatch, capsys):
+    import types
+
+    c7_ns = _load_cell_helpers("cell-7-verify-and-export", {"_B601_RUN_EXPORT": False})
+    maybe_disconnect = c7_ns["_maybe_disconnect_runtime"]
+
+    # 1. enabled=False never imports google.colab.
+    monkeypatch.delitem(sys.modules, "google.colab", raising=False)
+    monkeypatch.delitem(sys.modules, "google", raising=False)
+    assert maybe_disconnect(False) is False
+    assert "google.colab" not in sys.modules
+
+    # 2. enabled=True outside Colab returns False cleanly without raising.
+    orig_import = __import__
+
+    def _block_colab(name, *args, **kwargs):
+        if name == "google.colab" or name.startswith("google.colab."):
+            raise ImportError("no google.colab")
+        return orig_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.__import__", _block_colab)
+    assert maybe_disconnect(True) is False
+    assert "Không chạy trên Google Colab" in capsys.readouterr().out
+    monkeypatch.setattr("builtins.__import__", orig_import)
+
+    # 3. enabled=True on Colab flushes Drive strictly BEFORE calling runtime.unassign().
+    order: list[str] = []
+    fake_google = types.ModuleType("google")
+    fake_colab = types.ModuleType("google.colab")
+    fake_colab.drive = types.SimpleNamespace(flush_and_unmount=lambda: order.append("flush"))
+    fake_colab.runtime = types.SimpleNamespace(unassign=lambda: order.append("unassign"))
+    fake_google.colab = fake_colab
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.colab", fake_colab)
+    monkeypatch.setattr(c7_ns["time"], "sleep", lambda _s: order.append("sleep"))
+
+    assert maybe_disconnect(True) is True
+    assert order == ["flush", "sleep", "unassign"]
+    assert "Đang flush & unmount Google Drive" in capsys.readouterr().out
+
+    # 4. If drive.flush_and_unmount() fails, runtime.unassign() MUST NOT be called.
+    order.clear()
+
+    def _fail_flush():
+        order.append("flush_fail")
+        raise RuntimeError("FUSE busy")
+
+    fake_colab.drive = types.SimpleNamespace(flush_and_unmount=_fail_flush)
+    assert maybe_disconnect(True) is False
+    assert order == ["flush_fail"]
+    err_out = capsys.readouterr().out
+    assert "KHÔNG tự ngắt runtime" in err_out
+    assert "FUSE busy" in err_out
 
 
 def test_parse_compact_number():
