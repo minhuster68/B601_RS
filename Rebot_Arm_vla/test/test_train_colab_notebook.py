@@ -3,6 +3,7 @@
 import ast
 import io
 import json
+import os
 import struct
 import sys
 import tarfile
@@ -977,6 +978,224 @@ def test_is_checkpoint_complete(tmp_path: Path):
     trav_cfg = {"steps": [{"registry_name": "norm", "state_file": "../escape.safetensors"}]}
     assert is_complete(_make_checkpoint(tmp_path / "proc_trav", preprocessor=trav_cfg)) is False
 
+    # Directory-based processor artifacts (e.g. tokenizer/ from TokenizerProcessorStep).
+    tok_cfg = {"steps": [{"registry_name": "tokenizer", "artifacts": {"tokenizer_name": "tokenizer"}}]}
+    assert is_complete(
+        _make_checkpoint(
+            tmp_path / "tok_ok",
+            preprocessor=tok_cfg,
+            extra_files={"pretrained_model/tokenizer/tokenizer.json": '{"version": "1.0"}'},
+        )
+    ) is True
+
+    # Empty directory artifact (no files).
+    tok_empty_dir = _make_checkpoint(tmp_path / "tok_empty_dir", preprocessor=tok_cfg)
+    (tok_empty_dir / "pretrained_model" / "tokenizer").mkdir()
+    assert is_complete(tok_empty_dir) is False
+
+    # Directory artifact containing only a 0-byte file.
+    assert is_complete(
+        _make_checkpoint(
+            tmp_path / "tok_zero_file",
+            preprocessor=tok_cfg,
+            empty=("pretrained_model/tokenizer/tokenizer.json",),
+            extra_files={"pretrained_model/tokenizer/tokenizer.json": b""},
+        )
+    ) is False
+
+    # Directory artifact containing a symlink inside pretrained_model/tokenizer/link.
+    tok_inner_link = _make_checkpoint(
+        tmp_path / "tok_inner_link",
+        preprocessor=tok_cfg,
+        extra_files={"pretrained_model/tokenizer/tokenizer.json": '{"version": "1.0"}'},
+    )
+    (tok_inner_link / "pretrained_model" / "tokenizer" / "link").symlink_to(
+        tok_inner_link / "pretrained_model" / "tokenizer" / "tokenizer.json"
+    )
+    assert is_complete(tok_inner_link) is False
+
+    # Symlinked directory artifact pretrained_model/tokenizer.
+    real_tok_dir = tmp_path / "real_tokenizer"
+    real_tok_dir.mkdir()
+    (real_tok_dir / "tokenizer.json").write_text('{"version": "1.0"}', encoding="utf-8")
+    tok_sym_dir = _make_checkpoint(tmp_path / "tok_sym_dir", preprocessor=tok_cfg)
+    (tok_sym_dir / "pretrained_model" / "tokenizer").symlink_to(real_tok_dir)
+    assert is_complete(tok_sym_dir) is False
+
+    # Missing directory artifact.
+    assert is_complete(_make_checkpoint(tmp_path / "tok_missing", preprocessor=tok_cfg)) is False
+
+    # Path-traversal artifact.
+    tok_trav_cfg = {"steps": [{"registry_name": "tokenizer", "artifacts": {"tokenizer_name": "../escape"}}]}
+    assert is_complete(_make_checkpoint(tmp_path / "tok_trav", preprocessor=tok_trav_cfg)) is False
+
+    # Regular file artifact (non-empty -> True, empty -> False).
+    file_art_cfg = {"steps": [{"registry_name": "vocab", "artifacts": {"vocab": "vocab.json"}}]}
+    assert is_complete(
+        _make_checkpoint(
+            tmp_path / "file_art_ok",
+            preprocessor=file_art_cfg,
+            extra_files={"pretrained_model/vocab.json": "{}"},
+        )
+    ) is True
+    assert is_complete(
+        _make_checkpoint(
+            tmp_path / "file_art_empty",
+            preprocessor=file_art_cfg,
+            empty=("pretrained_model/vocab.json",),
+            extra_files={"pretrained_model/vocab.json": ""},
+        )
+    ) is False
+
+    # Directory passed as state_file (not artifacts) must be rejected.
+    dir_state_cfg = {"steps": [{"registry_name": "norm", "state_file": "tokenizer"}]}
+    dir_state_ckpt = _make_checkpoint(
+        tmp_path / "dir_state_file",
+        preprocessor=dir_state_cfg,
+        extra_files={"pretrained_model/tokenizer/tokenizer.json": '{"version": "1.0"}'},
+    )
+    assert is_complete(dir_state_ckpt) is False
+
+    # Nested subdirectory with binary non-UTF-8 file and no top-level files -> True.
+    assert is_complete(
+        _make_checkpoint(
+            tmp_path / "tok_nested_bin",
+            preprocessor=tok_cfg,
+            extra_files={"pretrained_model/tokenizer/sub/tokenizer.model": b"\x80\x81\x82"},
+        )
+    ) is True
+
+    # Nested symlink inside subdirectory alongside valid top-level file -> False (full traversal).
+    tok_nested_sym = _make_checkpoint(
+        tmp_path / "tok_nested_sym",
+        preprocessor=tok_cfg,
+        extra_files={
+            "pretrained_model/tokenizer/tokenizer.json": '{"version": "1.0"}',
+            "pretrained_model/tokenizer/sub/tokenizer.model": b"\x80\x81\x82",
+        },
+    )
+    (tok_nested_sym / "pretrained_model" / "tokenizer" / "sub" / "link").symlink_to(
+        tok_nested_sym / "pretrained_model" / "tokenizer" / "tokenizer.json"
+    )
+    assert is_complete(tok_nested_sym) is False
+
+    # Symlinked intermediate parent dir pointing inside pretrained_model -> False.
+    sym_parent_art_cfg = {"steps": [{"registry_name": "tokenizer", "artifacts": {"tok": "sub/tokenizer"}}]}
+    sym_parent_art = _make_checkpoint(
+        tmp_path / "sym_parent_art",
+        preprocessor=sym_parent_art_cfg,
+        extra_files={"pretrained_model/real_sub/tokenizer/tokenizer.json": '{"version": "1.0"}'},
+    )
+    (sym_parent_art / "pretrained_model" / "sub").symlink_to(
+        sym_parent_art / "pretrained_model" / "real_sub"
+    )
+    assert is_complete(sym_parent_art) is False
+
+    sym_parent_state_cfg = {"steps": [{"registry_name": "norm", "state_file": "sub/step_0.safetensors"}]}
+    sym_parent_state = _make_checkpoint(
+        tmp_path / "sym_parent_state",
+        preprocessor=sym_parent_state_cfg,
+        extra_files={"pretrained_model/real_sub/step_0.safetensors": st_bytes},
+    )
+    (sym_parent_state / "pretrained_model" / "sub").symlink_to(
+        sym_parent_state / "pretrained_model" / "real_sub"
+    )
+    assert is_complete(sym_parent_state) is False
+
+    # NUL byte in state_file / artifacts -> False (no uncaught ValueError).
+    nul_state_cfg = {"steps": [{"registry_name": "norm", "state_file": "tokenizer\x00bad"}]}
+    assert is_complete(_make_checkpoint(tmp_path / "nul_state", preprocessor=nul_state_cfg)) is False
+    nul_art_cfg = {"steps": [{"registry_name": "tok", "artifacts": {"tok": "tokenizer\x00bad"}}]}
+    assert is_complete(_make_checkpoint(tmp_path / "nul_art", preprocessor=nul_art_cfg)) is False
+
+    # Directory named foo.safetensors/ in artifacts -> False.
+    for art_ref in ("foo.safetensors", "foo.safetensors/"):
+        slug = "slash" if art_ref.endswith("/") else "noslash"
+        st_dir_art_cfg = {"steps": [{"registry_name": "bad", "artifacts": {"w": art_ref}}]}
+        assert is_complete(
+            _make_checkpoint(
+                tmp_path / f"st_dir_art_{slug}",
+                preprocessor=st_dir_art_cfg,
+                extra_files={"pretrained_model/foo.safetensors/data.bin": b"abc"},
+            )
+        ) is False
+
+    # FIFO inside tokenizer/ alongside valid file -> False.
+    if hasattr(os, "mkfifo"):
+        tok_fifo = _make_checkpoint(
+            tmp_path / "tok_fifo",
+            preprocessor=tok_cfg,
+            extra_files={"pretrained_model/tokenizer/tokenizer.json": '{"version": "1.0"}'},
+        )
+        os.mkfifo(tok_fifo / "pretrained_model" / "tokenizer" / "pipe")
+        assert is_complete(tok_fifo) is False
+
+    # Broken symlink inside tokenizer/ -> False.
+    tok_broken_sym = _make_checkpoint(
+        tmp_path / "tok_broken_sym",
+        preprocessor=tok_cfg,
+        extra_files={"pretrained_model/tokenizer/tokenizer.json": '{"version": "1.0"}'},
+    )
+    (tok_broken_sym / "pretrained_model" / "tokenizer" / "dangling").symlink_to(
+        tok_broken_sym / "pretrained_model" / "tokenizer" / "does_not_exist"
+    )
+    assert is_complete(tok_broken_sym) is False
+
+    # Symlinked state_file -> False.
+    sym_state = _make_checkpoint(
+        tmp_path / "sym_state_file",
+        preprocessor=proc_cfg,
+        extra_files={"pretrained_model/real_step_0.safetensors": st_bytes},
+    )
+    (sym_state / "pretrained_model" / "policy_preprocessor_step_0.safetensors").symlink_to(
+        sym_state / "pretrained_model" / "real_step_0.safetensors"
+    )
+    assert is_complete(sym_state) is False
+
+    # Valid vs corrupt .safetensors artifact file in artifacts.
+    st_art_cfg = {"steps": [{"registry_name": "stats", "artifacts": {"s": "extra.safetensors"}}]}
+    assert is_complete(
+        _make_checkpoint(
+            tmp_path / "st_art_ok",
+            preprocessor=st_art_cfg,
+            extra_files={"pretrained_model/extra.safetensors": st_bytes},
+        )
+    ) is True
+    assert is_complete(
+        _make_checkpoint(
+            tmp_path / "st_art_corrupt",
+            preprocessor=st_art_cfg,
+            extra_files={"pretrained_model/extra.safetensors": b"not-safetensors"},
+        )
+    ) is False
+
+    # Postprocessor directory artifact (policy_postprocessor.json).
+    assert is_complete(
+        _make_checkpoint(
+            tmp_path / "post_tok_ok",
+            postprocessor=tok_cfg,
+            extra_files={"pretrained_model/tokenizer/tokenizer.json": '{"version": "1.0"}'},
+        )
+    ) is True
+    assert is_complete(_make_checkpoint(tmp_path / "post_tok_missing", postprocessor=tok_cfg)) is False
+
+    # EMA enable flag: False does not require ema_state.safetensors; True (with/without file), {}, and non-bool do.
+    assert is_complete(
+        _make_checkpoint(tmp_path / "ema_disabled", ema={"enable": False}, omit=("training_state/ema_state.safetensors",))
+    ) is True
+    assert is_complete(
+        _make_checkpoint(tmp_path / "ema_enabled_ok", ema={"enable": True})
+    ) is True
+    assert is_complete(
+        _make_checkpoint(tmp_path / "ema_enabled_missing", ema={"enable": True}, omit=("training_state/ema_state.safetensors",))
+    ) is False
+    assert is_complete(
+        _make_checkpoint(tmp_path / "ema_empty_dict_missing", ema={}, omit=("training_state/ema_state.safetensors",))
+    ) is False
+    assert is_complete(
+        _make_checkpoint(tmp_path / "ema_nonbool_missing", ema={"enable": 0}, omit=("training_state/ema_state.safetensors",))
+    ) is False
+
     # Symlink must be rejected.
     link = tmp_path / "last"
     link.symlink_to(tmp_path / "act_ok")
@@ -1015,6 +1234,32 @@ def test_sync_completed_checkpoints_and_log(tmp_path: Path):
     (local_root / "020000" / "training_state" / "optimizer_param_groups.json").write_text("[]", encoding="utf-8")
     assert sync_ckpts(local_root, drive_root) == ["020000"]
     assert h["find_latest_numeric_checkpoint"](drive_root).name == "020000"
+
+    # Checkpoint with a tokenizer/ artifact directory containing a nested binary file syncs intact,
+    # while a checkpoint with a symlink inside tokenizer/ is NOT synced.
+    tok_cfg = {"steps": [{"registry_name": "tokenizer", "artifacts": {"tokenizer_name": "tokenizer"}}]}
+    _make_checkpoint(
+        local_root / "030000",
+        preprocessor=tok_cfg,
+        extra_files={
+            "pretrained_model/tokenizer/tokenizer.json": '{"version": "1.0"}',
+            "pretrained_model/tokenizer/sub/tokenizer.model": b"\x80\x81\x82",
+        },
+    )
+    bad_tok_ckpt = _make_checkpoint(
+        local_root / "040000",
+        preprocessor=tok_cfg,
+        extra_files={"pretrained_model/tokenizer/tokenizer.json": '{"version": "1.0"}'},
+    )
+    (bad_tok_ckpt / "pretrained_model" / "tokenizer" / "link").symlink_to(
+        bad_tok_ckpt / "pretrained_model" / "tokenizer" / "tokenizer.json"
+    )
+    assert sync_ckpts(local_root, drive_root) == ["030000"]
+    synced_tok_ckpt = drive_root / "030000"
+    assert h["is_checkpoint_complete"](synced_tok_ckpt) is True
+    assert (synced_tok_ckpt / "pretrained_model" / "tokenizer" / "tokenizer.json").read_text(encoding="utf-8") == '{"version": "1.0"}'
+    assert (synced_tok_ckpt / "pretrained_model" / "tokenizer" / "sub" / "tokenizer.model").read_bytes() == b"\x80\x81\x82"
+    assert not (drive_root / "040000").exists()
 
     # Log sync test.
     local_log = tmp_path / "train.log"
