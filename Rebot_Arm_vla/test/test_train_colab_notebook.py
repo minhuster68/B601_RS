@@ -828,6 +828,479 @@ def test_cell2_config_warnings(capsys):
     assert "ResNet50_Weights.IMAGENET1K_V2" in act_out
     assert "Cấu hình hợp lệ!" in act_out
 
+    # ENABLE_WANDB=True with valid project/entity passes and prints summary.
+    wandb_out = _run_cell2(ENABLE_WANDB=True, WANDB_PROJECT="b601-vla_test", WANDB_ENTITY="my-team")
+    assert "ENABLE_WANDB     : True" in wandb_out
+    assert "WANDB_PROJECT: b601-vla_test" in wandb_out
+    assert "Cấu hình hợp lệ!" in wandb_out
+
+    # ENABLE_WANDB=True with invalid WANDB_PROJECT / WANDB_ENTITY raises ValueError.
+    with pytest.raises(ValueError):
+        _run_cell2(ENABLE_WANDB=True, WANDB_PROJECT="bad/project")
+    with pytest.raises(ValueError):
+        _run_cell2(ENABLE_WANDB=True, WANDB_PROJECT="b601-vla", WANDB_ENTITY="bad entity")
+
+
+def test_parse_compact_number():
+    h = _load_cell6_helpers()
+    parse = h["parse_compact_number"]
+
+    assert parse("200") == pytest.approx(200.0)
+    assert parse("5K") == pytest.approx(5000.0)
+    assert parse("1.2M") == pytest.approx(1_200_000.0)
+    assert parse("3G") == pytest.approx(3_000_000_000.0)
+    assert parse("2.5B") == pytest.approx(2_500_000_000.0)
+    assert parse(" 4.5K ") == pytest.approx(4500.0)
+    assert parse("-1.5") == pytest.approx(-1.5)
+    assert parse("1e-4") == pytest.approx(1e-4)
+
+    for bad in ("", "abc", "nan", "inf", "-inf", "1.2X", "1e309", "K"):
+        assert parse(bad) is None
+
+
+def test_train_log_metric_parser():
+    h = _load_cell6_helpers()
+    Parser = h["TrainLogMetricParser"]
+
+    # Exact < 1000 step with ACT metrics.
+    p = Parser()
+    res = p.parse_line(
+        "INFO step:200 smpl:3.2K ep:1 epch:0.25 loss:0.450 l1_loss:0.400 kld_loss:0.050 "
+        "grdn:1.25 lr:1.0e-05 updt_s:0.12 data_s:0.01 smp/s:133.3 mem_gb:4.2"
+    )
+    assert res is not None
+    step, metrics = res
+    assert step == 200
+    assert metrics == {
+        "train/epoch": pytest.approx(0.25),
+        "train/loss": pytest.approx(0.450),
+        "train/l1_loss": pytest.approx(0.400),
+        "train/kld_loss": pytest.approx(0.050),
+        "train/grad_norm": pytest.approx(1.25),
+        "train/lr": pytest.approx(1e-5),
+        "train/updt_s": pytest.approx(0.12),
+        "train/data_s": pytest.approx(0.01),
+        "train/samples_per_s": pytest.approx(133.3),
+        "sys/gpu_mem_gb": pytest.approx(4.2),
+    }
+
+    # tqdm prefix overrides compact step token.
+    res_tqdm = p.parse_line(
+        "Training:  25%| 10000/40000 [10:00<30:00, 16.6it/s] "
+        "step:10K smpl:160K ep:5 epch:2.5 loss:0.111 flow_loss:0.099 grdn:0.5"
+    )
+    assert res_tqdm is not None
+    assert res_tqdm[0] == 10000
+    assert res_tqdm[1]["train/flow_loss"] == pytest.approx(0.099)
+    assert res_tqdm[1]["train/loss"] == pytest.approx(0.111)
+
+    # Non-metric, malformed, and warning lines return None.
+    assert p.parse_line("WARNING: something harmless happened") is None
+    assert p.parse_line("INFO loading dataset from disk") is None
+    assert p.parse_line("step:10200 loss:nan") is None
+    assert p.parse_line("INFO step:10200 loss:0.200foo grdn:0.5") is None
+
+    # Compact suffix on non-step metric (e.g. smp/s:1.2K) and trailing boundaries.
+    res_compact = p.parse_line(
+        "INFO step:10200 smpl:160K ep:5 epch:2.5 loss:0.150, smp/s:1.2K]"
+    )
+    assert res_compact is not None
+    assert res_compact[0] == 10200
+    assert res_compact[1]["train/loss"] == pytest.approx(0.150)
+    assert res_compact[1]["train/samples_per_s"] == pytest.approx(1200.0)
+
+    # NO-tqdm (TQDM_DISABLE=1) across step:5K with log_freq=200.
+    p_notqdm = Parser(initial_step=4400, log_freq=200)
+    expected_steps = [4600, 4800, 5000, 5200, 5400]
+    for exp_step in expected_steps:
+        out = p_notqdm.parse_line("INFO step:5K smpl:80K ep:3 epch:1.5 loss:0.200 grdn:0.8")
+        assert out is not None
+        assert out[0] == exp_step
+        assert out[1]["train/loss"] == pytest.approx(0.200)
+
+    # Custom 'log_freq': 100 and JSON double-quoted "log_freq": 100 parsed from config lines.
+    p_custom = Parser(initial_step=0, log_freq=200)
+    assert p_custom.parse_line("{'log_freq': 100, 'save_freq': 10000}") is None
+    assert p_custom.log_freq == 100
+    p_json_freq = Parser(initial_step=0, log_freq=200)
+    assert p_json_freq.parse_line('{"log_freq": 100, "save_freq": 10000}') is None
+    assert p_json_freq.log_freq == 100
+
+    # ckpt_match updates last_step only (not last_train_step).
+    assert p_custom.parse_line("Checkpoint policy after step 1000") is None
+    assert p_custom.last_step == 1000
+    assert p_custom.last_train_step == 0
+    out_after_ckpt = p_custom.parse_line("INFO step:1K smpl:16K ep:1 epch:1.0 loss:0.300")
+    assert out_after_ckpt is not None and out_after_ckpt[0] == 1000
+    assert p_custom.last_train_step == 1000
+    out_next_after_ckpt = p_custom.parse_line("INFO step:1K smpl:18K ep:1 epch:1.1 loss:0.290")
+    assert out_next_after_ckpt is not None and out_next_after_ckpt[0] == 1100
+
+    # eval_loss line updates last_step only and emits eval/loss; out-of-order eval is skipped.
+    eval_out = p_custom.parse_line("INFO step 2000: eval_loss=0.1234")
+    assert eval_out == (2000, {"eval/loss": pytest.approx(0.1234)})
+    assert p_custom.last_step == 2000
+    assert p_custom.last_train_step == 1100
+    assert p_custom.parse_line("INFO step 1900: eval_loss=0.9999") is None
+    assert p_custom.last_step == 2000
+
+    # eval_steps=500 with log_freq=200: 1400 -> eval 1500 -> step:2K = 1600 -> 1800 -> 2000.
+    p_eval500 = Parser(initial_step=1200, log_freq=200)
+    assert p_eval500.parse_line("INFO step:1K loss:0.400")[0] == 1400
+    assert p_eval500.parse_line("INFO step 1500: eval_loss=0.350") == (1500, {"eval/loss": pytest.approx(0.350)})
+    assert p_eval500.last_step == 1500
+    assert p_eval500.last_train_step == 1400
+    assert p_eval500.parse_line("INFO step:2K loss:0.320")[0] == 1600
+    assert p_eval500.parse_line("INFO step:2K loss:0.310")[0] == 1800
+    assert p_eval500.parse_line("INFO step:2K loss:0.300")[0] == 2000
+
+    # eval_steps=1100 with log_freq=200: zero drift, no dropped eval/loss.
+    p_eval1100 = Parser(initial_step=800, log_freq=200)
+    assert p_eval1100.parse_line("INFO step:1000 loss:0.500")[0] == 1000
+    assert p_eval1100.parse_line("INFO step 1100: eval_loss=0.450") == (1100, {"eval/loss": pytest.approx(0.450)})
+    assert p_eval1100.parse_line("INFO step:1K loss:0.420")[0] == 1200
+    assert p_eval1100.parse_line("INFO step:1K loss:0.400")[0] == 1400
+    assert p_eval1100.parse_line("INFO step:2K loss:0.380")[0] == 1600
+    assert p_eval1100.parse_line("INFO step:2K loss:0.360")[0] == 1800
+    assert p_eval1100.parse_line("INFO step:2K loss:0.340")[0] == 2000
+    assert p_eval1100.parse_line("INFO step:2K loss:0.320")[0] == 2200
+    assert p_eval1100.parse_line("INFO step 2200: eval_loss=0.310") == (2200, {"eval/loss": pytest.approx(0.310)})
+
+    # Non-multiple initial_step=10050 with log_freq=200 snaps next step:10K tick to 10200.
+    p_nonmult = Parser(initial_step=10050, log_freq=200)
+    r_nm1 = p_nonmult.parse_line("INFO step:10K loss:0.200")
+    r_nm2 = p_nonmult.parse_line("INFO step:10K loss:0.190")
+    assert r_nm1 is not None and r_nm1[0] == 10200
+    assert r_nm2 is not None and r_nm2[0] == 10400
+
+    # Resume from initial_step=10000 maintains monotonic exact steps.
+    p_resume = Parser(initial_step=10000, log_freq=200)
+    r1 = p_resume.parse_line("INFO step:10K smpl:160K ep:5 epch:5.0 loss:0.150 flow_loss:0.120")
+    r2 = p_resume.parse_line("INFO step:10K smpl:163K ep:5 epch:5.1 loss:0.145 flow_loss:0.115")
+    assert r1 is not None and r1[0] == 10200
+    assert r2 is not None and r2[0] == 10400
+    assert r2[1]["train/flow_loss"] == pytest.approx(0.115)
+
+
+def test_load_or_create_wandb_run_id(tmp_path: Path):
+    import re
+
+    h = _load_cell6_helpers()
+    load_or_create = h["load_or_create_wandb_run_id"]
+    id_re = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+
+    run_dir = tmp_path / "drive_run"
+    id_file = run_dir / "wandb_run_id.txt"
+
+    # Fresh run writes valid run ID atomically.
+    fresh_id = load_or_create(run_dir, resume=False)
+    assert id_re.fullmatch(fresh_id)
+    assert id_file.is_file()
+    assert id_file.read_text(encoding="utf-8").strip() == fresh_id
+    assert not any(p.name.startswith(".") for p in run_dir.iterdir())
+
+    # Resume reuses saved ID.
+    reused_id = load_or_create(run_dir, resume=True)
+    assert reused_id == fresh_id
+
+    # Resume with corrupt ID regenerates and persists a valid ID.
+    id_file.write_text("bad id!!\n", encoding="utf-8")
+    regen_id = load_or_create(run_dir, resume=True)
+    assert id_re.fullmatch(regen_id)
+    assert regen_id != fresh_id
+    assert id_file.read_text(encoding="utf-8").strip() == regen_id
+
+    # Resume with missing ID file generates and persists a valid ID.
+    id_file.unlink()
+    missing_regen_id = load_or_create(run_dir, resume=True)
+    assert id_re.fullmatch(missing_regen_id)
+    assert id_file.is_file()
+
+
+def test_wandb_log_bridge(tmp_path: Path, monkeypatch):
+    import types
+
+    h = _load_cell6_helpers()
+    Bridge = h["WandbLogBridge"]
+
+    # enabled=False must never import wandb.
+    monkeypatch.delitem(sys.modules, "wandb", raising=False)
+    disabled_bridge = Bridge(
+        enabled=False,
+        project="b601-vla",
+        entity="",
+        run_name="act_disabled",
+        drive_run_dir=tmp_path / "disabled",
+        resume=False,
+        initial_step=0,
+        config={"policy_type": "act"},
+    )
+    disabled_bridge.start()
+    disabled_bridge.handle_line("INFO step:200 loss:0.5")
+    disabled_bridge.finish(0)
+    assert "wandb" not in sys.modules
+    assert not (tmp_path / "disabled" / "wandb_run_id.txt").exists()
+
+    # enabled=True with fake wandb module + WANDB_API_KEY env.
+    events: dict = {"login": [], "init": [], "logs": [], "finish": [], "raise_once": True}
+
+    fake_run = types.SimpleNamespace(url="https://wandb.ai/test/b601-vla/runs/abc123")
+    fake_wandb = types.ModuleType("wandb")
+
+    def _login(**kwargs):
+        events["login"].append(kwargs)
+
+    def _init(**kwargs):
+        events["init"].append(kwargs)
+        return fake_run
+
+    def _log(metrics, step):
+        if events["raise_once"]:
+            events["raise_once"] = False
+            raise RuntimeError("transient network error")
+        events["logs"].append((step, metrics))
+
+    def _finish(exit_code=0):
+        events["finish"].append(exit_code)
+
+    fake_wandb.login = _login
+    fake_wandb.init = _init
+    fake_wandb.log = _log
+    fake_wandb.finish = _finish
+
+    monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+    monkeypatch.setenv("WANDB_API_KEY", "test-secret-key")
+
+    run_dir = tmp_path / "enabled"
+    bridge = Bridge(
+        enabled=True,
+        project="b601-vla",
+        entity="my-team",
+        run_name="act_enabled",
+        drive_run_dir=run_dir,
+        resume=False,
+        initial_step=0,
+        config={"policy_type": "act"},
+    )
+    bridge.start()
+    assert events["login"] == [{"key": "test-secret-key", "relogin": True}]
+    assert len(events["init"]) == 1
+    assert events["init"][0]["project"] == "b601-vla"
+    assert events["init"][0]["entity"] == "my-team"
+    assert events["init"][0]["resume"] is None
+
+    # First metric call hits RuntimeError and must be swallowed safely.
+    bridge.handle_line("INFO step:200 loss:0.500 grdn:1.0")
+    # Subsequent metric calls still succeed at exact monotonic steps.
+    bridge.handle_line("INFO step:400 loss:0.400 l1_loss:0.350")
+    bridge.handle_line("INFO step 400: eval_loss=0.380")
+    bridge.finish(0)
+
+    assert len(events["logs"]) == 2
+    assert events["logs"][0][0] == 400
+    assert events["logs"][0][1]["train/loss"] == pytest.approx(0.400)
+    assert events["logs"][0][1]["train/l1_loss"] == pytest.approx(0.350)
+    assert events["logs"][1] == (400, {"eval/loss": pytest.approx(0.380)})
+    assert events["finish"] == [0]
+
+    # WANDB_API_KEY unset calls wandb.login() with no kwargs.
+    monkeypatch.delenv("WANDB_API_KEY", raising=False)
+    monkeypatch.delitem(sys.modules, "google.colab", raising=False)
+    monkeypatch.delitem(sys.modules, "google", raising=False)
+    login_args: list[tuple[tuple, dict]] = []
+    fake_wandb.login = lambda *args, **kwargs: login_args.append((args, kwargs))
+    no_key_bridge = Bridge(
+        enabled=True,
+        project="b601-vla",
+        entity="",
+        run_name="act_no_key",
+        drive_run_dir=tmp_path / "no_key",
+        resume=False,
+        initial_step=0,
+        config={"policy_type": "act"},
+    )
+    no_key_bridge.start()
+    assert login_args == [((), {})]
+    no_key_bridge.finish(0)
+
+
+def test_resolve_wandb_api_key_colab_fallback(monkeypatch):
+    import types
+
+    h = _load_cell6_helpers()
+    resolve = h["resolve_wandb_api_key"]
+    monkeypatch.delenv("WANDB_API_KEY", raising=False)
+
+    fake_google = types.ModuleType("google")
+    fake_colab = types.ModuleType("google.colab")
+    fake_userdata = types.SimpleNamespace(get=lambda name: "  colab-secret-123  " if name == "WANDB_API_KEY" else None)
+    fake_colab.userdata = fake_userdata
+    fake_google.colab = fake_colab
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.colab", fake_colab)
+    assert resolve() == "colab-secret-123"
+
+    # Exception in userdata.get returns None cleanly.
+    def _boom(_name):
+        raise RuntimeError("secret not found")
+
+    fake_colab.userdata = types.SimpleNamespace(get=_boom)
+    assert resolve() is None
+
+
+def test_run_training_wandb_fresh_and_resume(tmp_path: Path, monkeypatch):
+    import types
+
+    class _FakeCuda:
+        @staticmethod
+        def is_available() -> bool:
+            return True
+
+        @staticmethod
+        def get_device_capability(_idx: int) -> tuple[int, int]:
+            return (8, 9)
+
+    class _FakeTorch:
+        cuda = _FakeCuda()
+
+    monkeypatch.setitem(sys.modules, "torch", _FakeTorch())
+    monkeypatch.setenv("WANDB_API_KEY", "test-key-integration")
+
+    state: dict = {"init_calls": [], "log_calls": [], "finish_calls": []}
+    fake_wandb = types.ModuleType("wandb")
+    fake_wandb.login = lambda **_kwargs: None
+    fake_wandb.init = lambda **kwargs: (
+        state["init_calls"].append(kwargs)
+        or types.SimpleNamespace(url="https://wandb.ai/test/b601-vla/runs/live")
+    )
+    fake_wandb.log = lambda metrics, step: state["log_calls"].append((step, metrics))
+    fake_wandb.finish = lambda exit_code=0: state["finish_calls"].append(exit_code)
+    monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+
+    def _make_fake_popen(output_text: str):
+        class _FakePopen:
+            def __init__(self, cmd, stdout, stderr, text, bufsize, start_new_session, env):
+                self.stdout = io.StringIO(output_text)
+                self.pid = 23456
+                self._rc = 0
+
+            def poll(self):
+                return self._rc
+
+            def wait(self, timeout=None):
+                return self._rc
+
+        return _FakePopen
+
+    def _make_ns(base_dir: Path, *, resume: bool) -> dict:
+        h = _load_cell6_helpers()
+        h.update(
+            {
+                "LOCAL_OUTPUT_DIR": base_dir / "outputs" / "act_wandb_run",
+                "LOCAL_LOG_DIR": base_dir / "logs",
+                "DRIVE_RUN_DIR": base_dir / "drive_run",
+                "LOCAL_DATASET_DIR": tmp_path / "dataset",
+                "RUN_NAME": "act_wandb_run",
+                "POLICY_TYPE": "act",
+                "DATASET_REPO_ID": "local/test",
+                "BATCH_SIZE": 8,
+                "STEPS": 20000,
+                "SAVE_FREQ": 10000,
+                "EVAL_SPLIT": 0.1,
+                "EVAL_STEPS": 2000,
+                "ACT_CHUNK_SIZE": 40,
+                "USE_AMP": True,
+                "MIXED_PRECISION": "auto",
+                "NUM_WORKERS": 0,
+                "RESUME": resume,
+                "OVERWRITE_DRIVE_RUN": False,
+                "SYNC_INTERVAL_SEC": 60,
+                "SMOLVLA_BASE_PATH": "lerobot/smolvla_base",
+                "SMOLVLA_RENAME_MAP": "",
+                "ENABLE_IMAGE_AUGMENT": False,
+                "ACT_HIGH_RES_BACKBONE": False,
+                "ENABLE_WANDB": True,
+                "WANDB_PROJECT": "b601-vla",
+                "WANDB_ENTITY": "",
+            }
+        )
+        return h
+
+    # --- Fresh run writes wandb_run_id.txt and streams metrics ---
+    run_dir = tmp_path / "run_shared"
+    fresh_h = _make_ns(run_dir, resume=False)
+    monkeypatch.setattr(
+        fresh_h["subprocess"],
+        "Popen",
+        _make_fake_popen(
+            "INFO step:200 loss:0.600 l1_loss:0.550\n"
+            "INFO step 200: eval_loss=0.580\n"
+        ),
+    )
+    fresh_h["_run_training"]()
+
+    id_file = run_dir / "drive_run" / "wandb_run_id.txt"
+    assert id_file.is_file()
+    saved_run_id = id_file.read_text(encoding="utf-8").strip()
+    assert len(state["init_calls"]) == 1
+    assert state["init_calls"][0]["id"] == saved_run_id
+    assert state["init_calls"][0]["resume"] is None
+    assert state["init_calls"][0]["entity"] is None
+    assert state["init_calls"][0]["config"]["act_chunk_size"] == 40
+    assert state["init_calls"][0]["config"]["initial_step"] == 0
+    assert state["log_calls"][0][0] == 200
+    assert state["log_calls"][0][1]["train/loss"] == pytest.approx(0.600)
+    assert state["log_calls"][1] == (200, {"eval/loss": pytest.approx(0.580)})
+    assert state["finish_calls"] == [0]
+
+    # --- Resume reuses saved wandb_run_id.txt with resume="allow" and seeds log_freq from train_config.json ---
+    ckpt_10k = _make_checkpoint(
+        run_dir / "drive_run" / "checkpoints" / "010000",
+        overrides={
+            "pretrained_model/train_config.json": json.dumps(
+                {
+                    "scheduler": None,
+                    "accelerator": {"mixed_precision": "no"},
+                    "ema": None,
+                    "log_freq": 100,
+                }
+            )
+        },
+    )
+    assert ckpt_10k.is_dir()
+    resume_h = _make_ns(run_dir, resume=True)
+    monkeypatch.setattr(
+        resume_h["subprocess"],
+        "Popen",
+        _make_fake_popen(
+            "INFO step:10K loss:0.250 l1_loss:0.220\n"
+            "INFO step:10K loss:0.240 l1_loss:0.210\n"
+        ),
+    )
+    resume_h["_run_training"]()
+
+    assert len(state["init_calls"]) == 2
+    assert state["init_calls"][1]["id"] == saved_run_id
+    assert state["init_calls"][1]["resume"] == "allow"
+    assert state["init_calls"][1]["config"]["initial_step"] == 10000
+    assert state["log_calls"][2][0] == 10100
+    assert state["log_calls"][2][1]["train/loss"] == pytest.approx(0.250)
+    assert state["log_calls"][3][0] == 10200
+    assert state["log_calls"][3][1]["train/loss"] == pytest.approx(0.240)
+    assert state["finish_calls"] == [0, 0]
+
+    # --- Exception in subprocess.Popen after wandb_bridge.start() still calls wandb.finish(exit_code=-1) ---
+    err_dir = tmp_path / "run_popen_error"
+    err_h = _make_ns(err_dir, resume=False)
+
+    def _raise_popen(*_args, **_kwargs):
+        raise OSError("failed to spawn lerobot-train")
+
+    monkeypatch.setattr(err_h["subprocess"], "Popen", _raise_popen)
+    with pytest.raises(OSError, match="failed to spawn lerobot-train"):
+        err_h["_run_training"]()
+    assert state["finish_calls"] == [0, 0, -1]
+
 
 def test_lerobot_071_cli_parse_dry_run(tmp_path: Path):
     lerobot = pytest.importorskip("lerobot")
