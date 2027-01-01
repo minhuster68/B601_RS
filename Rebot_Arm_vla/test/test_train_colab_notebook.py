@@ -181,8 +181,17 @@ def test_static_safety_and_pins():
     assert 'filter="data"' in cell3_src
     assert ".extract_complete" in cell3_src
 
-    # m10: Cell 7 uses find_latest_complete_checkpoint.
-    assert "find_latest_complete_checkpoint" in cells_by_id["cell-7-verify-and-export"]
+    # m10: Cell 7 uses find_latest_complete_checkpoint and policy-agnostic loading.
+    cell7_src = cells_by_id["cell-7-verify-and-export"]
+    assert "find_latest_complete_checkpoint" in cell7_src
+    assert "PreTrainedConfig.from_pretrained" in cell7_src
+    assert "get_policy_class" in cell7_src
+
+    # Cell 4 defines extras for all 5 policies.
+    cell4_src = cells_by_id["cell-4-install-lerobot"]
+    assert '"diffusion": "[training,diffusion]"' in cell4_src
+    assert '"multi_task_dit": "[training,multi-task-dit]"' in cell4_src
+    assert '"xvla": "[training,xvla]"' in cell4_src
 
     # N12: Cell 8 checklist mentions processor safetensors.
     assert "policy_preprocessor_step_*.safetensors" in cells_by_id["cell-8-disconnect-reminder"]
@@ -318,6 +327,232 @@ def test_build_train_cmd_smolvla_fresh(tmp_path: Path):
     assert "--policy.use_amp=true" in cmd
     assert "--policy.push_to_hub=false" in cmd
     assert "--trackio.enable=false" in cmd
+
+
+def test_build_train_cmd_diffusion_dit_xvla(tmp_path: Path):
+    h = _load_cell6_helpers()
+    build_train_cmd = h["build_train_cmd"]
+
+    # Diffusion Policy valid command
+    diff_cmd = build_train_cmd(
+        policy_type="diffusion",
+        dataset_repo_id="local/b601_pick_corner_bracket",
+        dataset_root="/content/datasets/lerobot_pick_corner_bracket",
+        output_dir=tmp_path / "out_diff",
+        job_name="diff_v1",
+        batch_size=16,
+        steps=40000,
+        save_freq=10000,
+        mixed_precision="bf16",
+        diffusion_horizon=64,
+        diffusion_n_action_steps=32,
+        diffusion_resize_shape=(240, 320),
+        diffusion_crop_ratio=0.95,
+        diffusion_num_inference_steps=16,
+    )
+    assert "--policy.type=diffusion" in diff_cmd
+    assert "--policy.horizon=64" in diff_cmd
+    assert "--policy.n_action_steps=32" in diff_cmd
+    assert "--policy.resize_shape=[240,320]" in diff_cmd
+    assert "--policy.crop_ratio=0.95" in diff_cmd
+    assert "--policy.noise_scheduler_type=DDIM" in diff_cmd
+    assert "--policy.num_inference_steps=16" in diff_cmd
+
+    # Diffusion invalid params rejected
+    for bad_kwargs in (
+        {"diffusion_horizon": 60},  # not multiple of 8
+        {"diffusion_horizon": 4},
+        {"diffusion_horizon": True},
+        {"diffusion_n_action_steps": 64},  # must be <= horizon - 1
+        {"diffusion_n_action_steps": 0},
+        {"diffusion_n_action_steps": True},
+        {"diffusion_resize_shape": (32, 320)},
+        {"diffusion_resize_shape": (240.9, 320)},
+        {"diffusion_resize_shape": (True, 320)},
+        {"diffusion_crop_ratio": 0.0},
+        {"diffusion_crop_ratio": 1.1},
+        {"diffusion_crop_ratio": True},
+        {"diffusion_crop_ratio": float("nan")},
+        {"diffusion_crop_ratio": float("inf")},
+        {"diffusion_num_inference_steps": 0},
+        {"diffusion_num_inference_steps": True},
+    ):
+        with pytest.raises(ValueError):
+            build_train_cmd(
+                policy_type="diffusion",
+                dataset_repo_id="local/x",
+                dataset_root="/content/datasets/x",
+                output_dir=tmp_path / "bad_diff",
+                job_name="bad",
+                batch_size=8,
+                steps=100,
+                save_freq=50,
+                **bad_kwargs,
+            )
+
+    # Multi-Task DiT flow_matching (accepts n_action_steps == horizon - 1)
+    dit_fm_cmd = build_train_cmd(
+        policy_type="multi_task_dit",
+        dataset_repo_id="local/b601_pick_corner_bracket",
+        dataset_root="/content/datasets/lerobot_pick_corner_bracket",
+        output_dir=tmp_path / "out_dit_fm",
+        job_name="dit_fm_v1",
+        batch_size=8,
+        steps=40000,
+        save_freq=10000,
+        mixed_precision="bf16",
+        dit_objective="flow_matching",
+        dit_horizon=32,
+        dit_n_action_steps=31,
+        dit_num_inference_steps=16,
+        dit_image_resize_size=240,
+    )
+    assert "--policy.type=multi_task_dit" in dit_fm_cmd
+    assert "--policy.objective=flow_matching" in dit_fm_cmd
+    assert "--policy.horizon=32" in dit_fm_cmd
+    assert "--policy.n_action_steps=31" in dit_fm_cmd
+    assert "--policy.image_resize_shape=[240,240]" in dit_fm_cmd
+    assert "--policy.image_crop_shape=[224,224]" in dit_fm_cmd
+    assert "--policy.num_integration_steps=16" in dit_fm_cmd
+    assert not any(arg.startswith("--policy.noise_scheduler_type=") for arg in dit_fm_cmd)
+    assert not any(arg.startswith("--policy.num_inference_steps=") for arg in dit_fm_cmd)
+
+    # Multi-Task DiT diffusion
+    dit_diff_cmd = build_train_cmd(
+        policy_type="multi_task_dit",
+        dataset_repo_id="local/b601_pick_corner_bracket",
+        dataset_root="/content/datasets/lerobot_pick_corner_bracket",
+        output_dir=tmp_path / "out_dit_diff",
+        job_name="dit_diff_v1",
+        batch_size=8,
+        steps=40000,
+        save_freq=10000,
+        mixed_precision="bf16",
+        dit_objective="diffusion",
+        dit_horizon=32,
+        dit_n_action_steps=24,
+        dit_num_inference_steps=12,
+        dit_image_resize_size=256,
+    )
+    assert "--policy.objective=diffusion" in dit_diff_cmd
+    assert "--policy.noise_scheduler_type=DDIM" in dit_diff_cmd
+    assert "--policy.num_inference_steps=12" in dit_diff_cmd
+    assert "--policy.image_resize_shape=[256,256]" in dit_diff_cmd
+    assert not any(arg.startswith("--policy.num_integration_steps=") for arg in dit_diff_cmd)
+
+    # Multi-Task DiT invalid params rejected
+    for bad_kwargs in (
+        {"dit_objective": "ddpm"},
+        {"dit_horizon": 0},
+        {"dit_horizon": 1},
+        {"dit_horizon": True},
+        {"dit_n_action_steps": 32},  # must be <= horizon - 1 (n_obs_steps=2)
+        {"dit_n_action_steps": 33},
+        {"dit_n_action_steps": 0},
+        {"dit_n_action_steps": True},
+        {"dit_num_inference_steps": 0},
+        {"dit_num_inference_steps": True},
+        {"dit_image_resize_size": 200},
+        {"dit_image_resize_size": 240.5},
+        {"dit_image_resize_size": True},
+    ):
+        with pytest.raises(ValueError):
+            build_train_cmd(
+                policy_type="multi_task_dit",
+                dataset_repo_id="local/x",
+                dataset_root="/content/datasets/x",
+                output_dir=tmp_path / "bad_dit",
+                job_name="bad",
+                batch_size=8,
+                steps=100,
+                save_freq=50,
+                **bad_kwargs,
+            )
+
+    # X-VLA bf16 -> bfloat16, fp16/no -> float32 (only action_mode="auto" for B601-RS 7-DoF)
+    xvla_rm = '{"observation.images.cam_ext":"observation.images.image","observation.images.cam_wrist":"observation.images.image2"}'
+    xvla_bf16 = build_train_cmd(
+        policy_type="xvla",
+        dataset_repo_id="local/b601_pick_corner_bracket",
+        dataset_root="/content/datasets/lerobot_pick_corner_bracket",
+        output_dir=tmp_path / "out_xvla_bf16",
+        job_name="xvla_v1",
+        batch_size=4,
+        steps=20000,
+        save_freq=10000,
+        mixed_precision="bf16",
+        xvla_base_path="lerobot/xvla-base",
+        xvla_rename_map=xvla_rm,
+        xvla_action_mode="auto",
+        xvla_freeze_vision=True,
+        xvla_freeze_language=False,
+    )
+    assert "--policy.path=lerobot/xvla-base" in xvla_bf16
+    assert "--policy.type=xvla" not in xvla_bf16
+    assert not any(arg.startswith("--policy.empty_cameras") for arg in xvla_bf16)
+    assert f"--rename_map={xvla_rm}" in xvla_bf16
+    assert "--policy.dtype=bfloat16" in xvla_bf16
+    assert "--policy.action_mode=auto" in xvla_bf16
+    assert "--policy.freeze_vision_encoder=true" in xvla_bf16
+    assert "--policy.freeze_language_encoder=false" in xvla_bf16
+    assert "--policy.train_policy_transformer=true" in xvla_bf16
+    assert "--policy.train_soft_prompts=true" in xvla_bf16
+
+    for mp in ("fp16", "no"):
+        xvla_f32 = build_train_cmd(
+            policy_type="xvla",
+            dataset_repo_id="local/x",
+            dataset_root="/content/datasets/x",
+            output_dir=tmp_path / f"out_xvla_{mp}",
+            job_name="xvla_v1",
+            batch_size=4,
+            steps=100,
+            save_freq=50,
+            mixed_precision=mp,
+            xvla_base_path="lerobot/xvla-base",
+            xvla_rename_map=xvla_rm,
+        )
+        assert "--policy.dtype=float32" in xvla_f32
+
+    for bad_kwargs in (
+        {"xvla_base_path": "   "},
+        {"xvla_action_mode": "joint"},
+        {"xvla_action_mode": "ee6d"},
+        {"xvla_action_mode": "delta"},
+        {"xvla_rename_map": ""},
+        {"xvla_rename_map": "{}"},
+        {"xvla_rename_map": '{"a": 123}'},
+        {"xvla_rename_map": '{" ": "observation.images.image"}'},
+        {"xvla_rename_map": '{"observation.images.cam_ext": "  "}'},
+        {"xvla_rename_map": '["a"]'},
+    ):
+        with pytest.raises(ValueError):
+            build_train_cmd(
+                policy_type="xvla",
+                dataset_repo_id="local/x",
+                dataset_root="/content/datasets/x",
+                output_dir=tmp_path / "bad_xvla",
+                job_name="bad",
+                batch_size=4,
+                steps=100,
+                save_freq=50,
+                **({"xvla_rename_map": xvla_rm} | bad_kwargs),
+            )
+
+    # SmolVLA rename_map also rejects whitespace-only keys/values
+    for bad_rm in ('{" ": "observation.images.camera1"}', '{"observation.images.cam_ext": "   "}'):
+        with pytest.raises(ValueError):
+            build_train_cmd(
+                policy_type="smolvla",
+                dataset_repo_id="local/x",
+                dataset_root="/content/datasets/x",
+                output_dir=tmp_path / "bad_smol_rm",
+                job_name="bad",
+                batch_size=8,
+                steps=100,
+                save_freq=50,
+                smolvla_rename_map=bad_rm,
+            )
 
 
 def test_build_train_cmd_image_augment_and_high_res_backbone(tmp_path: Path):
@@ -814,7 +1049,7 @@ def test_cell2_config_warnings(capsys):
 
     # SmolVLA + ACT_HIGH_RES_BACKBONE=True -> prints note, does not raise.
     smol_out = _run_cell2(POLICY_TYPE="smolvla", ACT_HIGH_RES_BACKBONE=True)
-    assert "ACT_HIGH_RES_BACKBONE" in smol_out
+    assert "chỉ áp dụng cho ACT" in smol_out
     assert "SmolVLA" in smol_out
     assert "Cấu hình hợp lệ!" in smol_out
 
@@ -839,6 +1074,67 @@ def test_cell2_config_warnings(capsys):
         _run_cell2(ENABLE_WANDB=True, WANDB_PROJECT="bad/project")
     with pytest.raises(ValueError):
         _run_cell2(ENABLE_WANDB=True, WANDB_PROJECT="b601-vla", WANDB_ENTITY="bad entity")
+
+    # Diffusion valid & invalid configs
+    diff_out = _run_cell2(POLICY_TYPE="diffusion", ACT_HIGH_RES_BACKBONE=True)
+    assert "chỉ áp dụng cho ACT" in diff_out
+    assert "khi chạy Diffusion." in diff_out
+    assert "Cấu hình hợp lệ!" in diff_out
+    for bad_diff in (
+        {"DIFFUSION_HORIZON": 60},
+        {"DIFFUSION_HORIZON": True},
+        {"DIFFUSION_N_ACTION_STEPS": 64},
+        {"DIFFUSION_N_ACTION_STEPS": True},
+        {"DIFFUSION_RESIZE_H": 32},
+        {"DIFFUSION_RESIZE_H": 240.9},
+        {"DIFFUSION_RESIZE_W": True},
+        {"DIFFUSION_CROP_RATIO": 0.0},
+        {"DIFFUSION_CROP_RATIO": True},
+        {"DIFFUSION_NUM_INFERENCE_STEPS": 0},
+        {"DIFFUSION_NUM_INFERENCE_STEPS": True},
+    ):
+        with pytest.raises(AssertionError):
+            _run_cell2(POLICY_TYPE="diffusion", **bad_diff)
+
+    # Multi-Task DiT valid & invalid configs
+    dit_out = _run_cell2(POLICY_TYPE="multi_task_dit", ACT_HIGH_RES_BACKBONE=True, DIT_HORIZON=32, DIT_N_ACTION_STEPS=31)
+    assert "chỉ áp dụng cho ACT" in dit_out
+    assert "khi chạy Multi-Task DiT." in dit_out
+    assert "Cấu hình hợp lệ!" in dit_out
+    for bad_dit in (
+        {"DIT_OBJECTIVE": "ddpm"},
+        {"DIT_HORIZON": 0},
+        {"DIT_HORIZON": 1},
+        {"DIT_HORIZON": True},
+        {"DIT_N_ACTION_STEPS": 32},
+        {"DIT_N_ACTION_STEPS": 33},
+        {"DIT_N_ACTION_STEPS": True},
+        {"DIT_NUM_INFERENCE_STEPS": 0},
+        {"DIT_NUM_INFERENCE_STEPS": True},
+        {"DIT_IMAGE_RESIZE_SIZE": 128},
+        {"DIT_IMAGE_RESIZE_SIZE": 240.5},
+        {"DIT_IMAGE_RESIZE_SIZE": True},
+    ):
+        with pytest.raises(AssertionError):
+            _run_cell2(POLICY_TYPE="multi_task_dit", **bad_dit)
+
+    # X-VLA valid & invalid configs (only action_mode="auto" allowed for B601-RS 7-DoF)
+    xvla_out = _run_cell2(POLICY_TYPE="xvla", ACT_HIGH_RES_BACKBONE=True, XVLA_ACTION_MODE="auto")
+    assert "chỉ áp dụng cho ACT" in xvla_out
+    assert "khi chạy X-VLA." in xvla_out
+    assert "Cấu hình hợp lệ!" in xvla_out
+    for bad_xvla in (
+        {"XVLA_BASE_PATH": " "},
+        {"XVLA_ACTION_MODE": "joint"},
+        {"XVLA_ACTION_MODE": "ee6d"},
+        {"XVLA_ACTION_MODE": "invalid"},
+        {"XVLA_RENAME_MAP": "{}"},
+        {"XVLA_RENAME_MAP": '{"cam_ext": 1}'},
+        {"XVLA_RENAME_MAP": '{" ": "observation.images.image"}'},
+        {"XVLA_RENAME_MAP": '{"observation.images.cam_ext": "  "}'},
+    ):
+        with pytest.raises(AssertionError):
+            _run_cell2(POLICY_TYPE="xvla", **bad_xvla)
 
 
 def test_parse_compact_number():
@@ -1302,6 +1598,214 @@ def test_run_training_wandb_fresh_and_resume(tmp_path: Path, monkeypatch):
     assert state["finish_calls"] == [0, 0, -1]
 
 
+def test_run_training_diffusion_dit_xvla_wandb_and_globals(tmp_path: Path, monkeypatch, capsys):
+    import types
+
+    class _FakeCuda:
+        @staticmethod
+        def is_available() -> bool:
+            return True
+
+        @staticmethod
+        def get_device_capability(_idx: int) -> tuple[int, int]:
+            return (8, 9)
+
+    class _FakeTorch:
+        cuda = _FakeCuda()
+
+    monkeypatch.setitem(sys.modules, "torch", _FakeTorch())
+    monkeypatch.setenv("WANDB_API_KEY", "test-key-multi")
+
+    init_calls: list[dict] = []
+    finish_calls: list[int] = []
+    fake_wandb = types.ModuleType("wandb")
+    fake_wandb.login = lambda **_kwargs: None
+    fake_wandb.init = lambda **kwargs: (
+        init_calls.append(kwargs)
+        or types.SimpleNamespace(url="https://wandb.ai/test/b601-vla/runs/multi")
+    )
+    fake_wandb.log = lambda *_args, **_kwargs: None
+    fake_wandb.finish = lambda exit_code=0: finish_calls.append(exit_code)
+    monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+
+    seen_cmds: list[list[str]] = []
+
+    class _FakePopen:
+        def __init__(self, cmd, stdout, stderr, text, bufsize, start_new_session, env):
+            seen_cmds.append(cmd)
+            self.stdout = io.StringIO("INFO step:200 loss:0.500\n")
+            self.pid = 34567
+            self._rc = 0
+
+        def poll(self):
+            return self._rc
+
+        def wait(self, timeout=None):
+            return self._rc
+
+    xvla_rm = '{"observation.images.cam_ext":"observation.images.image","observation.images.cam_wrist":"observation.images.image2"}'
+    cases = [
+        (
+            "diffusion",
+            "auto",
+            {
+                "DIFFUSION_HORIZON": 64,
+                "DIFFUSION_N_ACTION_STEPS": 24,
+                "DIFFUSION_RESIZE_H": 240,
+                "DIFFUSION_RESIZE_W": 320,
+                "DIFFUSION_CROP_RATIO": 0.9,
+                "DIFFUSION_NUM_INFERENCE_STEPS": 12,
+            },
+            {
+                "diffusion_horizon": 64,
+                "diffusion_n_action_steps": 24,
+                "diffusion_resize_shape": [240, 320],
+                "diffusion_crop_ratio": 0.9,
+                "diffusion_num_inference_steps": 12,
+            },
+            ["--policy.type=diffusion", "--policy.horizon=64", "--policy.n_action_steps=24", "--policy.resize_shape=[240,320]"],
+        ),
+        (
+            "multi_task_dit",
+            "auto",
+            {
+                "DIT_OBJECTIVE": "diffusion",
+                "DIT_HORIZON": 32,
+                "DIT_N_ACTION_STEPS": 31,
+                "DIT_NUM_INFERENCE_STEPS": 10,
+                "DIT_IMAGE_RESIZE_SIZE": 256,
+            },
+            {
+                "dit_objective": "diffusion",
+                "dit_horizon": 32,
+                "dit_n_action_steps": 31,
+                "dit_num_inference_steps": 10,
+                "dit_image_resize_size": 256,
+            },
+            ["--policy.type=multi_task_dit", "--policy.objective=diffusion", "--policy.n_action_steps=31", "--policy.image_resize_shape=[256,256]"],
+        ),
+        (
+            "xvla",
+            "auto",
+            {
+                "XVLA_BASE_PATH": "lerobot/xvla-base",
+                "XVLA_RENAME_MAP": xvla_rm,
+                "XVLA_ACTION_MODE": "auto",
+                "XVLA_FREEZE_VISION": True,
+                "XVLA_FREEZE_LANGUAGE": False,
+            },
+            {
+                "xvla_base_path": "lerobot/xvla-base",
+                "xvla_action_mode": "auto",
+                "xvla_dtype": "bfloat16",
+                "xvla_freeze_vision": True,
+                "xvla_freeze_language": False,
+            },
+            ["--policy.path=lerobot/xvla-base", "--policy.dtype=bfloat16", "--policy.action_mode=auto"],
+        ),
+        (
+            "xvla",
+            "fp16",
+            {
+                "XVLA_BASE_PATH": "lerobot/xvla-base",
+                "XVLA_RENAME_MAP": xvla_rm,
+                "XVLA_ACTION_MODE": "auto",
+                "XVLA_FREEZE_VISION": False,
+                "XVLA_FREEZE_LANGUAGE": True,
+            },
+            {
+                "xvla_base_path": "lerobot/xvla-base",
+                "xvla_action_mode": "auto",
+                "xvla_dtype": "float32",
+                "xvla_freeze_vision": False,
+                "xvla_freeze_language": True,
+            },
+            ["--policy.path=lerobot/xvla-base", "--policy.dtype=float32", "--policy.action_mode=auto"],
+        ),
+    ]
+
+    for idx, (policy_type, mp, extra_globals, expected_cfg, expected_args) in enumerate(cases):
+        base_dir = tmp_path / f"case_{idx}_{policy_type}_{mp}"
+        h = _load_cell6_helpers()
+        h.update(
+            {
+                "LOCAL_OUTPUT_DIR": base_dir / "outputs" / f"run_{idx}",
+                "LOCAL_LOG_DIR": base_dir / "logs",
+                "DRIVE_RUN_DIR": base_dir / "drive_run",
+                "LOCAL_DATASET_DIR": tmp_path / "dataset",
+                "RUN_NAME": f"run_{idx}",
+                "POLICY_TYPE": policy_type,
+                "DATASET_REPO_ID": "local/test",
+                "BATCH_SIZE": 8,
+                "STEPS": 100,
+                "SAVE_FREQ": 50,
+                "EVAL_SPLIT": 0.0,
+                "EVAL_STEPS": 0,
+                "ACT_CHUNK_SIZE": 40,
+                "USE_AMP": True,
+                "MIXED_PRECISION": mp,
+                "NUM_WORKERS": 0,
+                "RESUME": False,
+                "OVERWRITE_DRIVE_RUN": False,
+                "SYNC_INTERVAL_SEC": 60,
+                "SMOLVLA_BASE_PATH": "lerobot/smolvla_base",
+                "SMOLVLA_RENAME_MAP": "",
+                "ENABLE_IMAGE_AUGMENT": False,
+                "ACT_HIGH_RES_BACKBONE": True,
+                "ENABLE_WANDB": True,
+                "WANDB_PROJECT": "b601-vla",
+                "WANDB_ENTITY": "",
+            }
+        )
+        h.update(extra_globals)
+        monkeypatch.setattr(h["subprocess"], "Popen", _FakePopen)
+        h["_run_training"]()
+
+        out = capsys.readouterr().out
+        assert f"ACT high-res backbone: n/a ({policy_type})" in out
+        cfg = init_calls[-1]["config"]
+        for key, val in expected_cfg.items():
+            assert cfg[key] == val, f"{policy_type}/{mp}: expected {key}={val!r}, got {cfg.get(key)!r}"
+        for arg in expected_args:
+            assert arg in seen_cmds[-1]
+
+    assert finish_calls == [0, 0, 0, 0]
+
+    # Verify _run_training does NOT silently truncate float/bool globals before build_train_cmd checks them.
+    bad_dir = tmp_path / "case_bad_float_global"
+    bad_h = _load_cell6_helpers()
+    bad_h.update(
+        {
+            "LOCAL_OUTPUT_DIR": bad_dir / "outputs" / "bad_run",
+            "LOCAL_LOG_DIR": bad_dir / "logs",
+            "DRIVE_RUN_DIR": bad_dir / "drive_run",
+            "LOCAL_DATASET_DIR": tmp_path / "dataset",
+            "RUN_NAME": "bad_run",
+            "POLICY_TYPE": "diffusion",
+            "DATASET_REPO_ID": "local/test",
+            "BATCH_SIZE": 8,
+            "STEPS": 100,
+            "SAVE_FREQ": 50,
+            "EVAL_SPLIT": 0.0,
+            "EVAL_STEPS": 0,
+            "ACT_CHUNK_SIZE": 40,
+            "USE_AMP": True,
+            "MIXED_PRECISION": "auto",
+            "NUM_WORKERS": 0,
+            "RESUME": False,
+            "OVERWRITE_DRIVE_RUN": False,
+            "SYNC_INTERVAL_SEC": 60,
+            "SMOLVLA_BASE_PATH": "lerobot/smolvla_base",
+            "SMOLVLA_RENAME_MAP": "",
+            "ENABLE_IMAGE_AUGMENT": False,
+            "ACT_HIGH_RES_BACKBONE": False,
+            "DIFFUSION_RESIZE_H": 240.9,
+        }
+    )
+    with pytest.raises(ValueError):
+        bad_h["_run_training"]()
+
+
 def test_lerobot_071_cli_parse_dry_run(tmp_path: Path):
     lerobot = pytest.importorskip("lerobot")
     if getattr(lerobot, "__version__", None) != "0.7.1":
@@ -1461,6 +1965,193 @@ def test_lerobot_071_cli_parse_dry_run(tmp_path: Path):
     assert smol_resumed_cfg.accelerator.mixed_precision == "bf16"
     assert smol_resumed_cfg.policy.push_to_hub is False
     assert smol_resumed_cfg.trackio.enable is False
+
+    # Diffusion CLI parse + save_pretrained() -> resume=True round-trip.
+    diff_cmd = build_train_cmd(
+        policy_type="diffusion",
+        dataset_repo_id="local/b601_pick_corner_bracket",
+        dataset_root=dummy_dataset_dir,
+        output_dir=tmp_path / "diff_fresh_out",
+        job_name="diff_dry_run",
+        batch_size=16,
+        steps=40000,
+        save_freq=10000,
+        eval_split=0.1,
+        eval_steps=2000,
+        mixed_precision="bf16",
+        num_workers=4,
+        device="cpu",
+        diffusion_horizon=64,
+        diffusion_n_action_steps=32,
+        diffusion_resize_shape=(240, 320),
+        diffusion_crop_ratio=0.95,
+        diffusion_num_inference_steps=16,
+    )
+    diff_cfg = _parse(diff_cmd)
+    assert diff_cfg.policy.type == "diffusion"
+    assert diff_cfg.policy.horizon == 64
+    assert diff_cfg.policy.n_action_steps == 32
+    assert tuple(diff_cfg.policy.resize_shape) == (240, 320)
+    assert diff_cfg.policy.crop_ratio == pytest.approx(0.95)
+    assert diff_cfg.policy.noise_scheduler_type == "DDIM"
+    assert diff_cfg.policy.num_inference_steps == 16
+
+    diff_ckpt_pretrained = tmp_path / "diff_resume_src" / "checkpoints" / "010000" / "pretrained_model"
+    diff_ckpt_pretrained.mkdir(parents=True)
+    diff_cfg.save_pretrained(diff_ckpt_pretrained)
+    diff_resume_cmd = build_train_cmd(
+        policy_type="diffusion",
+        dataset_repo_id="local/b601_pick_corner_bracket",
+        dataset_root=dummy_dataset_dir,
+        output_dir=tmp_path / "diff_resume_out",
+        job_name="diff_dry_run",
+        batch_size=16,
+        steps=50000,
+        save_freq=10000,
+        resume=True,
+        resume_config_path=diff_ckpt_pretrained / "train_config.json",
+    )
+    diff_resumed_cfg = _parse(diff_resume_cmd)
+    assert diff_resumed_cfg.resume is True
+    assert diff_resumed_cfg.policy.type == "diffusion"
+    assert diff_resumed_cfg.policy.horizon == 64
+    assert diff_resumed_cfg.policy.n_action_steps == 32
+    assert diff_resumed_cfg.policy.noise_scheduler_type == "DDIM"
+    assert diff_resumed_cfg.policy.num_inference_steps == 16
+
+    # Multi-Task DiT (flow_matching + diffusion) CLI parse + save_pretrained() -> resume=True round-trip.
+    for obj in ("flow_matching", "diffusion"):
+        dit_cmd = build_train_cmd(
+            policy_type="multi_task_dit",
+            dataset_repo_id="local/b601_pick_corner_bracket",
+            dataset_root=dummy_dataset_dir,
+            output_dir=tmp_path / f"dit_{obj}_fresh_out",
+            job_name=f"dit_{obj}_dry_run",
+            batch_size=8,
+            steps=40000,
+            save_freq=10000,
+            eval_split=0.1,
+            eval_steps=2000,
+            mixed_precision="bf16",
+            num_workers=4,
+            device="cpu",
+            dit_objective=obj,
+            dit_horizon=32,
+            dit_n_action_steps=24,
+            dit_num_inference_steps=16,
+            dit_image_resize_size=240,
+        )
+        dit_cfg = _parse(dit_cmd)
+        assert dit_cfg.policy.type == "multi_task_dit"
+        assert dit_cfg.policy.objective == obj
+        assert dit_cfg.policy.horizon == 32
+        assert dit_cfg.policy.n_action_steps == 24
+        assert tuple(dit_cfg.policy.image_resize_shape) == (240, 240)
+        assert tuple(dit_cfg.policy.image_crop_shape) == (224, 224)
+        if obj == "diffusion":
+            assert dit_cfg.policy.noise_scheduler_type == "DDIM"
+            assert dit_cfg.policy.num_inference_steps == 16
+        else:
+            assert dit_cfg.policy.num_integration_steps == 16
+
+        dit_ckpt_pretrained = tmp_path / f"dit_{obj}_resume_src" / "checkpoints" / "010000" / "pretrained_model"
+        dit_ckpt_pretrained.mkdir(parents=True)
+        dit_cfg.save_pretrained(dit_ckpt_pretrained)
+        dit_resume_cmd = build_train_cmd(
+            policy_type="multi_task_dit",
+            dataset_repo_id="local/b601_pick_corner_bracket",
+            dataset_root=dummy_dataset_dir,
+            output_dir=tmp_path / f"dit_{obj}_resume_out",
+            job_name=f"dit_{obj}_dry_run",
+            batch_size=8,
+            steps=50000,
+            save_freq=10000,
+            resume=True,
+            resume_config_path=dit_ckpt_pretrained / "train_config.json",
+        )
+        dit_resumed_cfg = _parse(dit_resume_cmd)
+        assert dit_resumed_cfg.resume is True
+        assert dit_resumed_cfg.policy.type == "multi_task_dit"
+        assert dit_resumed_cfg.policy.objective == obj
+        assert dit_resumed_cfg.policy.horizon == 32
+        assert dit_resumed_cfg.policy.n_action_steps == 24
+
+    # X-VLA CLI parse + save_pretrained() -> resume=True round-trip (local config.json).
+    xvla_dir = tmp_path / "local_xvla_base"
+    xvla_dir.mkdir()
+    (xvla_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "type": "xvla",
+                "n_obs_steps": 1,
+                "input_features": {},
+                "output_features": {},
+                "device": "cpu",
+                "use_amp": False,
+                "push_to_hub": True,
+                "dtype": "float32",
+                "chunk_size": 32,
+                "n_action_steps": 32,
+                "action_mode": "auto",
+            }
+        ),
+        encoding="utf-8",
+    )
+    xvla_rm = '{"observation.images.cam_ext":"observation.images.image","observation.images.cam_wrist":"observation.images.image2"}'
+    xvla_cmd = build_train_cmd(
+        policy_type="xvla",
+        dataset_repo_id="local/b601_pick_corner_bracket",
+        dataset_root=dummy_dataset_dir,
+        output_dir=tmp_path / "xvla_fresh_out",
+        job_name="xvla_dry_run",
+        batch_size=4,
+        steps=20000,
+        save_freq=10000,
+        eval_split=0.1,
+        eval_steps=2000,
+        mixed_precision="bf16",
+        num_workers=4,
+        device="cpu",
+        xvla_base_path=str(xvla_dir),
+        xvla_rename_map=xvla_rm,
+        xvla_action_mode="auto",
+        xvla_freeze_vision=True,
+        xvla_freeze_language=False,
+    )
+    xvla_cfg = _parse(xvla_cmd)
+    assert xvla_cfg.policy.type == "xvla"
+    assert xvla_cfg.policy.pretrained_path == xvla_dir
+    assert str(xvla_cfg.policy.dtype) == "torch.bfloat16"
+    assert xvla_cfg.policy.action_mode == "auto"
+    assert xvla_cfg.policy.freeze_vision_encoder is True
+    assert xvla_cfg.policy.freeze_language_encoder is False
+    assert xvla_cfg.policy.train_policy_transformer is True
+    assert xvla_cfg.policy.train_soft_prompts is True
+    assert xvla_cfg.rename_map == {
+        "observation.images.cam_ext": "observation.images.image",
+        "observation.images.cam_wrist": "observation.images.image2",
+    }
+
+    xvla_ckpt_pretrained = tmp_path / "xvla_resume_src" / "checkpoints" / "010000" / "pretrained_model"
+    xvla_ckpt_pretrained.mkdir(parents=True)
+    xvla_cfg.save_pretrained(xvla_ckpt_pretrained)
+    xvla_resume_cmd = build_train_cmd(
+        policy_type="xvla",
+        dataset_repo_id="local/b601_pick_corner_bracket",
+        dataset_root=dummy_dataset_dir,
+        output_dir=tmp_path / "xvla_resume_out",
+        job_name="xvla_dry_run",
+        batch_size=4,
+        steps=30000,
+        save_freq=10000,
+        resume=True,
+        resume_config_path=xvla_ckpt_pretrained / "train_config.json",
+    )
+    xvla_resumed_cfg = _parse(xvla_resume_cmd)
+    assert xvla_resumed_cfg.resume is True
+    assert xvla_resumed_cfg.policy.type == "xvla"
+    assert xvla_resumed_cfg.policy.action_mode == "auto"
+    assert str(xvla_resumed_cfg.policy.dtype) == "torch.bfloat16"
 
     # And eval_split=0 dry-run.
     noeval_cmd = build_train_cmd(

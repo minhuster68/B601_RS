@@ -970,8 +970,28 @@ def test_policy_worker_validation_helpers(tmp_path: Path):
     policy_worker._validate_and_apply_init_options(act_cfg, None, 4)
     assert act_cfg.n_action_steps == 4
 
-    # AMP resolution defaults False for smolvla, True for act on CUDA
+    # horizon bound checks on diffusion and multi_task_dit (respecting n_obs_steps)
+    diff_cfg = types.SimpleNamespace(type='diffusion', horizon=64, n_obs_steps=2, n_action_steps=32)
+    with pytest.raises(ValueError):
+        policy_worker._validate_and_apply_init_options(diff_cfg, None, 64)
+    policy_worker._validate_and_apply_init_options(diff_cfg, None, 63)
+    assert diff_cfg.n_action_steps == 63
+
+    dit_cfg = types.SimpleNamespace(type='multi_task_dit', horizon=32, n_obs_steps=2, n_action_steps=24)
+    with pytest.raises(ValueError):
+        policy_worker._validate_and_apply_init_options(dit_cfg, None, 32)
+    policy_worker._validate_and_apply_init_options(dit_cfg, None, 31)
+    assert dit_cfg.n_action_steps == 31
+
+    invalid_dit_cfg = types.SimpleNamespace(type='multi_task_dit', horizon=2, n_obs_steps=3, n_action_steps=1)
+    with pytest.raises(ValueError, match='horizon='):
+        policy_worker._validate_and_apply_init_options(invalid_dit_cfg, None, 1)
+
+    # AMP resolution defaults False for smolvla/xvla, True for others on CUDA
     assert policy_worker._resolve_use_amp('smolvla', None, 'cuda') is False
+    assert policy_worker._resolve_use_amp('xvla', None, 'cuda') is False
+    assert policy_worker._resolve_use_amp('diffusion', None, 'cuda') is True
+    assert policy_worker._resolve_use_amp('multi_task_dit', None, 'cuda') is True
     assert policy_worker._resolve_use_amp('act', None, 'cuda') is True
     assert policy_worker._resolve_use_amp('act', False, 'cuda') is False
     assert policy_worker._resolve_use_amp('act', True, 'cpu') is False
@@ -1027,6 +1047,15 @@ def test_policy_worker_validation_helpers(tmp_path: Path):
     policy_worker._validate_image_keys({'img_a', 'img_b'}, ['img_a', 'img_b'])
     with pytest.raises(ValueError, match='Image keys mismatch'):
         policy_worker._validate_image_keys({'img_a'}, ['img_a', 'img_b'])
+    policy_worker._validate_image_keys(
+        {'img_a', 'img_b'}, ['img_a', 'img_b', 'img_c'], allow_subset=True
+    )
+    with pytest.raises(ValueError, match='Image keys mismatch'):
+        policy_worker._validate_image_keys(set(), ['img_a', 'img_b', 'img_c'], allow_subset=True)
+    with pytest.raises(ValueError, match='Image keys mismatch'):
+        policy_worker._validate_image_keys(
+            {'img_a', 'unknown'}, ['img_a', 'img_b', 'img_c'], allow_subset=True
+        )
 
 
 # ---------------------------------------------------------------------------

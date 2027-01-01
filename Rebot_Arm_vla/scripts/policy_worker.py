@@ -25,6 +25,10 @@ if _SCRIPT_DIR not in sys.path:
 import numpy as np  # noqa: E402
 from policy_common import JOINT_NAMES, read_frame, validate_checkpoint_dir, write_frame  # noqa: E402
 
+_LANGUAGE_POLICIES = frozenset({'smolvla', 'multi_task_dit', 'xvla'})
+_SUBSET_IMAGE_KEY_POLICIES = frozenset({'smolvla', 'xvla'})
+_NO_DEFAULT_AMP_POLICIES = frozenset({'smolvla', 'xvla'})
+
 
 def _log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
@@ -103,9 +107,21 @@ def _validate_and_apply_init_options(
                 f'n_action_steps must be a positive integer, got {n_action_steps!r}'
             )
         steps = int(n_action_steps)
-        chunk_size = getattr(cfg, 'chunk_size', None)
-        if steps < 1 or (chunk_size is not None and steps > int(chunk_size)):
-            limit_desc = f'1..{int(chunk_size)}' if chunk_size is not None else '>= 1'
+        upper_bound = getattr(cfg, 'chunk_size', None)
+        if upper_bound is None:
+            horizon = getattr(cfg, 'horizon', None)
+            if horizon is not None:
+                upper_bound = int(horizon)
+                if getattr(cfg, 'type', None) in ('diffusion', 'multi_task_dit'):
+                    n_obs_steps = int(getattr(cfg, 'n_obs_steps', 1))
+                    upper_bound = upper_bound - n_obs_steps + 1
+                    if upper_bound < 1:
+                        raise ValueError(
+                            f'Invalid policy config: horizon={int(horizon)} < '
+                            f'n_obs_steps={n_obs_steps} for {cfg.type!r}'
+                        )
+        if steps < 1 or (upper_bound is not None and steps > int(upper_bound)):
+            limit_desc = f'1..{int(upper_bound)}' if upper_bound is not None else '>= 1'
             raise ValueError(
                 f'n_action_steps={steps} out of valid range ({limit_desc})'
             )
@@ -127,8 +143,8 @@ def _inspect_preprocessor_rename(ckpt_dir: Path) -> tuple[bool, dict[str, str]]:
 
 
 def _resolve_use_amp(cfg_type: str, requested: Any, device_type: str) -> bool:
-    """Resolve AMP enablement: defaults to False for ``smolvla``, True for others on CUDA."""
-    enabled = (cfg_type != 'smolvla') if requested is None else bool(requested)
+    """Resolve AMP enablement: defaults to False for ``smolvla``/``xvla``, True for others on CUDA."""
+    enabled = (cfg_type not in _NO_DEFAULT_AMP_POLICIES) if requested is None else bool(requested)
     return enabled and device_type == 'cuda'
 
 
@@ -154,8 +170,20 @@ def _decode_image_blob(meta: dict[str, Any], blob: bytes) -> tuple[str, np.ndarr
     return key, np.frombuffer(blob, dtype=np.uint8).reshape((height, width, channels)).copy()
 
 
-def _validate_image_keys(actual_keys: set[str], expected_image_keys: list[str]) -> None:
-    if expected_image_keys and set(expected_image_keys) != actual_keys:
+def _validate_image_keys(
+    actual_keys: set[str],
+    expected_image_keys: list[str],
+    *,
+    allow_subset: bool = False,
+) -> None:
+    if not expected_image_keys:
+        return
+    expected_set = set(expected_image_keys)
+    if allow_subset:
+        valid = bool(actual_keys) and actual_keys.issubset(expected_set)
+    else:
+        valid = expected_set == actual_keys
+    if not valid:
         raise ValueError(
             f'Image keys mismatch after rename_map: '
             f'expected {sorted(expected_image_keys)}, got {sorted(actual_keys)}'
@@ -227,8 +255,8 @@ def main() -> int:
 
         use_amp = _resolve_use_amp(cfg.type, req.get('use_amp'), device.type)
         task = str(req.get('task', '') or '')
-        if cfg.type == 'smolvla' and not task.strip():
-            _log('[worker] CẢNH BÁO: SmolVLA chạy với --task rỗng!')
+        if cfg.type in _LANGUAGE_POLICIES and not task.strip():
+            _log(f'[worker] CẢNH BÁO: {cfg.type} chạy với --task rỗng!')
 
         expected_image_keys = [
             key
@@ -286,6 +314,7 @@ def main() -> int:
             'policy_type': cfg.type,
             'device': str(device),
             'chunk_size': getattr(cfg, 'chunk_size', None),
+            'horizon': getattr(cfg, 'horizon', None),
             'n_action_steps': getattr(cfg, 'n_action_steps', None),
             'temporal_ensemble_coeff': getattr(cfg, 'temporal_ensemble_coeff', None),
             'expected_image_keys': expected_image_keys,
@@ -322,7 +351,11 @@ def main() -> int:
             post_image_keys = {
                 eff_map.get(k, k) for k in observation if k != 'observation.state'
             }
-            _validate_image_keys(post_image_keys, state['expected_image_keys'])
+            _validate_image_keys(
+                post_image_keys,
+                state['expected_image_keys'],
+                allow_subset=(state['policy_type'] in _SUBSET_IMAGE_KEY_POLICIES),
+            )
         else:
             active_map = (
                 state['rename_map']
@@ -333,14 +366,15 @@ def main() -> int:
             _validate_image_keys(
                 {k for k in observation if k != 'observation.state'},
                 state['expected_image_keys'],
+                allow_subset=(state['policy_type'] in _SUBSET_IMAGE_KEY_POLICIES),
             )
 
         task = req.get('task')
         active_task = state['task'] if task is None else str(task)
-        if state['policy_type'] == 'smolvla' and not active_task.strip():
+        if state['policy_type'] in _LANGUAGE_POLICIES and not active_task.strip():
             now = time.monotonic()
             if now - state['last_empty_task_warn'] >= 5.0:
-                _log('[worker] CẢNH BÁO: SmolVLA predict với task rỗng!')
+                _log(f"[worker] CẢNH BÁO: {state['policy_type']} predict với task rỗng!")
                 state['last_empty_task_warn'] = now
 
         t0 = time.perf_counter()
