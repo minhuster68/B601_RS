@@ -369,6 +369,17 @@ def _setup(context):
         te_coeff = value('temporal_ensemble_coeff').strip()
         if te_coeff:
             runner_args.extend(['--temporal-ensemble-coeff', te_coeff])
+        rtc_enabled = value('rtc') == 'true'
+        if rtc_enabled and te_coeff:
+            raise ValueError('rtc:=true cannot be combined with temporal_ensemble_coeff.')
+        if rtc_enabled:
+            runner_args.extend([
+                '--rtc',
+                '--rtc-execution-horizon', value('rtc_execution_horizon'),
+                '--rtc-max-guidance-weight', value('rtc_max_guidance_weight'),
+                '--rtc-prefetch-steps', value('rtc_prefetch_steps'),
+                '--rtc-blend-steps', value('rtc_blend_steps'),
+            ])
         n_action_steps = value('n_action_steps').strip()
         if n_action_steps:
             runner_args.extend(['--n-action-steps', n_action_steps])
@@ -445,6 +456,11 @@ def generate_launch_description():
         DeclareLaunchArgument('gripper_speed', default_value='0.15'),
         DeclareLaunchArgument('fps', default_value='20.0'),
         DeclareLaunchArgument('temporal_ensemble_coeff', default_value=''),
+        DeclareLaunchArgument('rtc', default_value='false', choices=['true', 'false']),
+        DeclareLaunchArgument('rtc_execution_horizon', default_value='10'),
+        DeclareLaunchArgument('rtc_max_guidance_weight', default_value='10.0'),
+        DeclareLaunchArgument('rtc_prefetch_steps', default_value='0'),
+        DeclareLaunchArgument('rtc_blend_steps', default_value='4'),
         DeclareLaunchArgument('n_action_steps', default_value=''),
         DeclareLaunchArgument('task', default_value=''),
         DeclareLaunchArgument('rename_map', default_value=''),

@@ -9,6 +9,7 @@ message packages. It never imports ``h5py``, ``torch``, or ``lerobot``.
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from collections.abc import Sequence
 import json
 import math
@@ -33,6 +34,7 @@ if _SCRIPT_DIR not in sys.path:
 
 from policy_common import (  # noqa: E402
     JOINT_NAMES,
+    AsyncActionChunkQueue,
     SafetyController,
     image_msg_to_rgb,
     read_frame,
@@ -284,6 +286,9 @@ class PolicyWorkerClient:
         rename_map: dict[str, str] | None = None,
         temporal_ensemble_coeff: float | None = None,
         n_action_steps: int | None = None,
+        rtc_enabled: bool = False,
+        rtc_execution_horizon: int = 10,
+        rtc_max_guidance_weight: float = 10.0,
     ) -> dict[str, Any]:
         ckpt = validate_checkpoint_dir(checkpoint)
         req: dict[str, Any] = {
@@ -299,7 +304,86 @@ class PolicyWorkerClient:
             req['temporal_ensemble_coeff'] = float(temporal_ensemble_coeff)
         if n_action_steps is not None:
             req['n_action_steps'] = int(n_action_steps)
+        if rtc_enabled:
+            req['rtc_enabled'] = True
+            req['rtc_execution_horizon'] = int(rtc_execution_horizon)
+            req['rtc_max_guidance_weight'] = float(rtc_max_guidance_weight)
         return self.request(req)
+
+    def predict_chunk(
+        self,
+        frames: Sequence[tuple[Sequence[float] | np.ndarray, dict[str, np.ndarray]]],
+        *,
+        task: str | None = None,
+        rename_map: dict[str, str] | None = None,
+        prev_chunk_id: int | None = None,
+        prev_chunk_index: int = 0,
+        inference_delay: int = 0,
+        execution_horizon: int | None = None,
+    ) -> tuple[int, np.ndarray, float, bool]:
+        if not frames:
+            raise ValueError('frames must be non-empty for predict_chunk')
+        frames_meta: list[dict[str, Any]] = []
+        blobs_meta: list[dict[str, Any]] = []
+        payloads: list[memoryview] = []
+        for qpos, images in frames:
+            q_arr = np.asarray(qpos, dtype=np.float32).reshape(-1)
+            if q_arr.shape != (len(JOINT_NAMES),) or not np.isfinite(q_arr).all():
+                raise ValueError(f'Invalid qpos for predict_chunk: shape={q_arr.shape}')
+            blob_count = 0
+            for key, img in images.items():
+                arr = np.ascontiguousarray(img, dtype=np.uint8)
+                if arr.ndim != 3:
+                    raise ValueError(f'Image {key!r} must be 3D (H, W, C), got shape {arr.shape}')
+                h, w, c = (int(dim) for dim in arr.shape)
+                view = memoryview(arr).cast('B')
+                blobs_meta.append(
+                    {
+                        'key': str(key),
+                        'height': h,
+                        'width': w,
+                        'channels': c,
+                        'nbytes': view.nbytes,
+                    }
+                )
+                payloads.append(view)
+                blob_count += 1
+            frames_meta.append(
+                {
+                    'qpos': [float(v) for v in q_arr],
+                    'blob_count': blob_count,
+                }
+            )
+        req: dict[str, Any] = {
+            'op': 'predict_chunk',
+            'frames': frames_meta,
+            'blobs': blobs_meta,
+            'prev_chunk_index': int(prev_chunk_index),
+            'inference_delay': int(inference_delay),
+        }
+        if prev_chunk_id is not None:
+            req['prev_chunk_id'] = int(prev_chunk_id)
+        if execution_horizon is not None:
+            req['execution_horizon'] = int(execution_horizon)
+        if task is not None:
+            req['task'] = str(task)
+        if rename_map is not None:
+            req['rename_map'] = dict(rename_map)
+        reply = self.request(req, payloads)
+        actions = np.asarray(reply['actions'], dtype=np.float64)
+        if (
+            actions.ndim != 2
+            or actions.shape[0] < 1
+            or actions.shape[1] != len(JOINT_NAMES)
+            or not np.isfinite(actions).all()
+        ):
+            raise RuntimeError(f'Worker returned invalid actions chunk: shape={actions.shape}')
+        return (
+            int(reply['chunk_id']),
+            actions,
+            float(reply.get('infer_ms', 0.0)),
+            bool(reply.get('rtc_guided', False)),
+        )
 
     def predict(
         self,
@@ -452,6 +536,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--max-action-jump-rad', type=float, default=1.0)
     parser.add_argument('--abort-on-large-jump', action='store_true')
     parser.add_argument('--temporal-ensemble-coeff', type=float, default=None)
+    parser.add_argument('--rtc', action='store_true', help='Enable async RTC chunk prefetching.')
+    parser.add_argument('--rtc-execution-horizon', type=int, default=10)
+    parser.add_argument('--rtc-max-guidance-weight', type=float, default=10.0)
+    parser.add_argument(
+        '--rtc-prefetch-steps',
+        type=int,
+        default=0,
+        help='Trigger next chunk prefetch when remaining steps <= N (0 = auto from infer latency).',
+    )
+    parser.add_argument('--rtc-blend-steps', type=int, default=4)
     parser.add_argument('--n-action-steps', type=int, default=None)
     parser.add_argument('--task', default='')
     parser.add_argument('--rename-map', default='')
@@ -484,6 +578,16 @@ def _validate_args(args: argparse.Namespace) -> None:
         not math.isfinite(args.temporal_ensemble_coeff) or args.temporal_ensemble_coeff < 0.0
     ):
         raise ValueError('--temporal-ensemble-coeff must be finite and >= 0.')
+    if args.rtc and args.temporal_ensemble_coeff is not None:
+        raise ValueError('--rtc cannot be combined with --temporal-ensemble-coeff.')
+    if args.rtc_execution_horizon < 1:
+        raise ValueError('--rtc-execution-horizon must be a positive integer.')
+    if not math.isfinite(args.rtc_max_guidance_weight) or args.rtc_max_guidance_weight <= 0.0:
+        raise ValueError('--rtc-max-guidance-weight must be finite and > 0.')
+    if args.rtc_prefetch_steps < 0:
+        raise ValueError('--rtc-prefetch-steps must be >= 0.')
+    if args.rtc_blend_steps < 0:
+        raise ValueError('--rtc-blend-steps must be >= 0.')
     if args.n_action_steps is not None and args.n_action_steps <= 0:
         raise ValueError('--n-action-steps must be a positive integer.')
     validate_checkpoint_dir(args.checkpoint)
@@ -518,6 +622,7 @@ def _create_runner_node_class(
             cameras: list[tuple[str, str]],
             tactile: list[tuple[str, str]],
             rename_map: dict[str, str],
+            init_info: dict[str, Any] | None = None,
         ) -> None:
             super().__init__('b601_policy_runner')
             self.args = args
@@ -527,6 +632,25 @@ def _create_runner_node_class(
             self.tactile = tactile
             self.max_stream_age_s = args.max_stream_age_ms / 1000.0
             self.rename_map = rename_map
+
+            info = init_info or {}
+            self.rtc_enabled = bool(getattr(args, 'rtc', False))
+            self.rtc_guided = bool(info.get('rtc_guided', False))
+            self.n_obs_steps = max(1, int(info.get('n_obs_steps', 1) or 1))
+            self.rtc_execution_horizon = int(getattr(args, 'rtc_execution_horizon', 10))
+            self.rtc_prefetch_steps = int(getattr(args, 'rtc_prefetch_steps', 0))
+            self.rtc_blend_steps = int(getattr(args, 'rtc_blend_steps', 4))
+            self.chunk_queue = AsyncActionChunkQueue()
+            self.obs_history: deque[tuple[np.ndarray, dict[str, np.ndarray]]] = deque(
+                maxlen=self.n_obs_steps
+            )
+            self.rtc_last_delay_steps = 0
+            self.rtc_last_skipped_steps = 0
+            self.rtc_last_blended_steps = 0
+            self.rtc_last_delay_clamped = False
+            self.rtc_chunk_count = 0
+            self.rtc_underrun_count = 0
+            self._rtc_est_infer_ms: float | None = None
 
             self.lock = threading.Lock()
             self._pub_lock = threading.Lock()
@@ -689,10 +813,48 @@ def _create_runner_node_class(
                 except Exception:  # noqa: BLE001
                     pass
 
+        def _rtc_clear_locked(self) -> None:
+            self.chunk_queue.clear()
+            self.obs_history.clear()
+
+        def _rtc_prefetch_margin_locked(self) -> int:
+            if self.rtc_prefetch_steps > 0:
+                return self.rtc_prefetch_steps
+            if self._rtc_est_infer_ms is not None:
+                est_steps = math.ceil((self._rtc_est_infer_ms / 1000.0) * self.args.fps)
+                return max(4, min(20, est_steps + 3))
+            return 8
+
+        def _rtc_estimated_delay_steps_locked(self, remaining: int) -> int:
+            if remaining <= 0:
+                return 0
+            if self._rtc_est_infer_ms is not None:
+                est_steps = math.ceil((self._rtc_est_infer_ms / 1000.0) * self.args.fps)
+                return max(1, min(remaining, est_steps))
+            return max(1, min(remaining, 4))
+
+        def _rtc_apply_action_locked(self, action: np.ndarray) -> np.ndarray | None:
+            if self.safety.armed:
+                current_q = self.latest_qpos[0]
+                cmd_q, hold_arm, hold_gripper, info = self.safety.step(action, current_q)
+                self.last_raw_jump_rad = info.get('raw_jump_rad')
+                self.latest_cmd = (cmd_q, hold_arm, hold_gripper)
+                if hold_arm and hold_gripper:
+                    self._arm_epoch += 1
+                    self._rtc_clear_locked()
+                    print(f'[HOLD] Safety đã ngắt ARM: {info.get("reason")}', flush=True)
+                    return None
+                return cmd_q
+            if self.args.dry_run and self.args.auto_preview and np.isfinite(action).all():
+                return np.clip(action, self.safety.lower, self.safety.upper)
+            return None
+
         def _disarm_locked(self, reason: str, *, log: bool = True) -> None:
             was_armed = self.safety.armed
             self.safety.disarm(reason)
             self._arm_epoch += 1
+            if self.rtc_enabled:
+                self._rtc_clear_locked()
             self.latest_cmd = (self._hold_q_locked(), True, True)
             if log and was_armed:
                 print(f'[HOLD] Đã ngắt ARM (lý do: {reason})', flush=True)
@@ -741,6 +903,8 @@ def _create_runner_node_class(
                     return False, 'Stream trở nên trễ khi ARM: ' + ', '.join(issues)
                 anchor = self.safety.arm(self.latest_qpos[0])
                 self._arm_epoch += 1
+                if self.rtc_enabled:
+                    self._rtc_clear_locked()
                 self.last_error = None
                 self.latest_cmd = (anchor, True, True)
                 mode_label = 'DRY-RUN preview' if self.args.dry_run else 'LIVE control'
@@ -756,6 +920,9 @@ def _create_runner_node_class(
                 self.worker.reset()
             except Exception as exc:  # noqa: BLE001
                 return False, f'Lỗi reset policy: {exc}'
+            if self.rtc_enabled:
+                with self.lock:
+                    self._rtc_clear_locked()
             return True, 'Đã reset bộ đệm policy.'
 
         def _on_set_armed(self, request: Any, response: Any):
@@ -795,6 +962,9 @@ def _create_runner_node_class(
             self._publish_command(q, hold_arm, hold_gripper)
 
         def _on_infer_timer(self) -> None:
+            if self.rtc_enabled:
+                self._on_infer_timer_rtc()
+                return
             with self.lock:
                 if self._stopping:
                     return
@@ -836,6 +1006,170 @@ def _create_runner_node_class(
                 args=(qpos_snap, images_snap, epoch),
                 daemon=True,
             ).start()
+
+        def _on_infer_timer_rtc(self) -> None:
+            preview_q: np.ndarray | None = None
+            launch_args: tuple[Any, ...] | None = None
+            with self.lock:
+                if self._stopping:
+                    return
+                now = time.monotonic()
+                should_infer = self.safety.armed or (self.args.dry_run and self.args.auto_preview)
+                if not should_infer:
+                    return
+                if not self.worker.is_alive():
+                    if self.safety.armed:
+                        self._disarm_locked('worker_exited')
+                    return
+                issues = self._stale_streams_locked(now)
+                if issues:
+                    if self.safety.armed:
+                        self._disarm_locked('stream_stale:' + ','.join(issues))
+                    return
+                if (
+                    self.infer_inflight
+                    and self.safety.armed
+                    and (now - self.infer_started_at) > self.args.infer_timeout_s
+                ):
+                    self._disarm_locked(
+                        f'infer_timeout:{(now - self.infer_started_at):.2f}s'
+                    )
+                    return
+
+                qpos_snap = self.latest_qpos[0].copy()
+                images_snap: dict[str, np.ndarray] = {}
+                for name, _ in self.cameras:
+                    images_snap[f'observation.images.{name}'] = self.latest_images[name][0]
+                for name, _ in self.tactile:
+                    images_snap[f'observation.images.{name}'] = self.latest_tactile[name][0]
+                self.obs_history.append((qpos_snap, images_snap))
+
+                popped = self.chunk_queue.pop()
+                if popped is not None:
+                    preview_q = self._rtc_apply_action_locked(popped)
+                    # Safety could disarm while applying popped action.
+                    if not (self.safety.armed or (self.args.dry_run and self.args.auto_preview)):
+                        return
+                elif self.infer_inflight:
+                    self.rtc_underrun_count += 1
+
+                if (
+                    not self.infer_inflight
+                    and self.chunk_queue.remaining() <= self._rtc_prefetch_margin_locked()
+                ):
+                    frames_snap = list(self.obs_history)
+                    cursor_at_start = self.chunk_queue.cursor
+                    rem_after_pop = self.chunk_queue.remaining()
+                    prev_chunk_id = self.chunk_queue.chunk_id if rem_after_pop > 0 else None
+                    prev_chunk_index = self.chunk_queue.index
+                    inference_delay = self._rtc_estimated_delay_steps_locked(rem_after_pop)
+                    self.infer_inflight = True
+                    self.infer_started_at = now
+                    epoch = self._arm_epoch
+                    launch_args = (
+                        frames_snap,
+                        epoch,
+                        cursor_at_start,
+                        prev_chunk_id,
+                        prev_chunk_index,
+                        inference_delay,
+                    )
+
+            if preview_q is not None:
+                with self.lock:
+                    stopping = self._stopping
+                if not stopping:
+                    self._publish_target(preview_q)
+
+            if launch_args is not None:
+                threading.Thread(
+                    target=self._run_chunk_infer_once,
+                    args=launch_args,
+                    daemon=True,
+                ).start()
+
+        def _run_chunk_infer_once(
+            self,
+            frames_snap: list[tuple[np.ndarray, dict[str, np.ndarray]]],
+            epoch: int,
+            cursor_at_start: int,
+            prev_chunk_id: int | None,
+            prev_chunk_index: int,
+            inference_delay: int,
+        ) -> None:
+            try:
+                chunk_id, actions, infer_ms, _rtc_guided = self.worker.predict_chunk(
+                    frames_snap,
+                    prev_chunk_id=prev_chunk_id,
+                    prev_chunk_index=prev_chunk_index,
+                    inference_delay=inference_delay,
+                    execution_horizon=self.rtc_execution_horizon,
+                )
+            except Exception as exc:  # noqa: BLE001
+                with self.lock:
+                    self.infer_inflight = False
+                    self.last_error = str(exc)
+                    if self.safety.armed:
+                        reason = (
+                            'worker_exited'
+                            if not self.worker.is_alive()
+                            else f'worker_error:{exc}'
+                        )
+                        self._disarm_locked(reason)
+                print(f'[LỖI WORKER] {exc}', flush=True)
+                return
+
+            preview_q: np.ndarray | None = None
+            with self.lock:
+                self.infer_inflight = False
+                self.last_infer_ms = infer_ms
+                self._rtc_est_infer_ms = (
+                    infer_ms
+                    if self._rtc_est_infer_ms is None
+                    else (0.5 * self._rtc_est_infer_ms + 0.5 * infer_ms)
+                )
+                self.pred_count += 1
+                self.rtc_chunk_count += 1
+                if not self._stopping:
+                    now = time.monotonic()
+                    issues = self._stale_streams_locked(now)
+                    active_ok = (
+                        self.safety.armed
+                        or (
+                            self.args.dry_run
+                            and self.args.auto_preview
+                            and not self.safety.armed
+                        )
+                    )
+                    if active_ok and epoch == self._arm_epoch:
+                        if self.safety.armed and not self.worker.is_alive():
+                            self._disarm_locked('worker_exited')
+                        elif issues:
+                            if self.safety.armed:
+                                self._disarm_locked('stream_stale:' + ','.join(issues))
+                        else:
+                            real_delay = max(0, self.chunk_queue.cursor - cursor_at_start)
+                            was_empty = self.chunk_queue.remaining() == 0
+                            merge_info = self.chunk_queue.merge(
+                                chunk_id,
+                                actions,
+                                real_delay=real_delay,
+                                blend_steps=self.rtc_blend_steps,
+                            )
+                            self.rtc_last_delay_steps = real_delay
+                            self.rtc_last_skipped_steps = merge_info['skipped_steps']
+                            self.rtc_last_blended_steps = merge_info['blended_steps']
+                            self.rtc_last_delay_clamped = bool(merge_info['delay_clamped'])
+                            if was_empty:
+                                popped = self.chunk_queue.pop()
+                                if popped is not None:
+                                    preview_q = self._rtc_apply_action_locked(popped)
+
+            if preview_q is not None:
+                with self.lock:
+                    stopping = self._stopping
+                if not stopping:
+                    self._publish_target(preview_q)
 
         def _run_infer_once(
             self,
@@ -926,12 +1260,30 @@ def _create_runner_node_class(
                 images = dict(self.latest_images)
                 tactile = dict(self.latest_tactile)
                 latest_q = self.latest_qpos
+                rtc_info = (
+                    self.rtc_guided,
+                    self.chunk_queue.remaining(),
+                    self.rtc_chunk_count,
+                    self.rtc_last_delay_steps,
+                    self.rtc_last_skipped_steps,
+                    self.rtc_last_blended_steps,
+                    self.rtc_last_delay_clamped,
+                    self.rtc_underrun_count,
+                )
             mode = 'DRY-RUN' if self.args.dry_run else 'LIVE'
             state_str = 'ARMED' if armed else f'HOLD ({reason})'
             print(f'Trạng thái: {state_str} | Mode: {mode} | Dự đoán: {pred_count}', flush=True)
             if infer_ms is not None:
                 print(
                     f'  infer_ms={infer_ms:.1f} ms | last_raw_jump={raw_jump if raw_jump is not None else "n/a"} rad',
+                    flush=True,
+                )
+            if self.rtc_enabled:
+                guided, q_rem, chunks, delay, skip, blend, clamped, underrun = rtc_info
+                clamped_tag = ', clamped' if clamped else ''
+                print(
+                    f'  [RTC] guided={guided} | q_rem={q_rem} | chunks={chunks} | '
+                    f'delay={delay} (skip={skip}, blend={blend}{clamped_tag}) | underrun={underrun}',
                     flush=True,
                 )
             if last_err:
@@ -1002,6 +1354,9 @@ def _run_ros(args: argparse.Namespace) -> int:
             rename_map=rename_map,
             temporal_ensemble_coeff=args.temporal_ensemble_coeff,
             n_action_steps=args.n_action_steps,
+            rtc_enabled=args.rtc,
+            rtc_execution_horizon=args.rtc_execution_horizon,
+            rtc_max_guidance_weight=args.rtc_max_guidance_weight,
         )
     except Exception:
         worker.close()
@@ -1012,7 +1367,9 @@ def _run_ros(args: argparse.Namespace) -> int:
         f'device={init_info.get("device")} | '
         f'chunk={init_info.get("chunk_size")} | '
         f'n_action_steps={init_info.get("n_action_steps")} | '
+        f'n_obs_steps={init_info.get("n_obs_steps", 1)} | '
         f'te={init_info.get("temporal_ensemble_coeff")} | '
+        f'rtc={init_info.get("rtc_enabled", False)} (guided={init_info.get("rtc_guided", False)}) | '
         f'expected_images={init_info.get("expected_image_keys")}',
         flush=True,
     )
@@ -1030,7 +1387,7 @@ def _run_ros(args: argparse.Namespace) -> int:
     )
 
     rclpy.init()
-    node = PolicyRunnerNode(args, worker, safety, cameras, tactile, rename_map)
+    node = PolicyRunnerNode(args, worker, safety, cameras, tactile, rename_map, init_info=init_info)
     executor = SingleThreadedExecutor()
     executor.add_node(node)
     stop_event = threading.Event()

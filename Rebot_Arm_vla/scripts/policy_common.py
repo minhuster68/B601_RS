@@ -317,6 +317,93 @@ class SafetyController:
         }
 
 
+class AsyncActionChunkQueue:
+    """Thread-external queue for async action chunks with delay-skip and linear cross-fade."""
+
+    def __init__(self) -> None:
+        self._actions: np.ndarray | None = None
+        self._chunk_id: int | None = None
+        self._index: int = 0
+        self._cursor: int = 0
+
+    @property
+    def cursor(self) -> int:
+        return self._cursor
+
+    @property
+    def chunk_id(self) -> int | None:
+        return self._chunk_id
+
+    @property
+    def index(self) -> int:
+        return self._index
+
+    def clear(self) -> None:
+        self._actions = None
+        self._chunk_id = None
+        self._index = 0
+        self._cursor = 0
+
+    def remaining(self) -> int:
+        if self._actions is None:
+            return 0
+        return max(0, int(self._actions.shape[0]) - self._index)
+
+    def pop(self) -> np.ndarray | None:
+        if self._actions is None or self._index >= self._actions.shape[0]:
+            return None
+        action = self._actions[self._index].copy()
+        self._index += 1
+        self._cursor += 1
+        return action
+
+    def merge(
+        self,
+        chunk_id: int,
+        new_actions: Sequence[Sequence[float]] | np.ndarray,
+        *,
+        real_delay: int,
+        blend_steps: int = 0,
+    ) -> dict[str, Any]:
+        """Replace queued actions with ``new_actions`` after skipping ``real_delay`` steps."""
+        if not _is_non_negative_int(real_delay):
+            raise ValueError(f'real_delay must be a non-negative int, got {real_delay!r}')
+        if not _is_non_negative_int(blend_steps):
+            raise ValueError(f'blend_steps must be a non-negative int, got {blend_steps!r}')
+        arr = np.asarray(new_actions, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[1] != len(JOINT_NAMES):
+            raise ValueError(
+                f'new_actions must have shape (T>=1, {len(JOINT_NAMES)}), got {arr.shape}'
+            )
+        if not np.isfinite(arr).all():
+            raise ValueError('new_actions contains non-finite values')
+
+        delay_clamped = real_delay >= arr.shape[0]
+        skip = min(int(real_delay), int(arr.shape[0]) - 1)
+        candidate = arr[skip:].copy()
+
+        blended_steps = 0
+        if blend_steps > 0 and self._actions is not None and self._index < self._actions.shape[0]:
+            old_tail = self._actions[self._index :]
+            n_blend = min(int(blend_steps), int(old_tail.shape[0]), int(candidate.shape[0]))
+            if n_blend > 0:
+                alpha = (np.arange(1, n_blend + 1, dtype=np.float64) / (n_blend + 1.0))[:, None]
+                candidate[:n_blend] = (
+                    (1.0 - alpha) * old_tail[:n_blend] + alpha * candidate[:n_blend]
+                )
+                blended_steps = n_blend
+
+        self._actions = candidate
+        self._chunk_id = int(chunk_id)
+        self._index = 0
+        return {
+            'skipped_steps': skip,
+            'delay_clamped': delay_clamped,
+            'blended_steps': blended_steps,
+            'remaining': int(candidate.shape[0]),
+        }
+
+
 def validate_checkpoint_dir(path: str | Path) -> Path:
     """Validate an extracted local LeRobot policy checkpoint directory."""
     resolved = Path(path).expanduser().resolve()

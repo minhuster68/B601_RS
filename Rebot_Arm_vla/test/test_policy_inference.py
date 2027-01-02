@@ -29,6 +29,7 @@ from policy_common import (  # noqa: E402
     JOINT_NAMES,
     MAX_HEADER_BYTES,
     MAX_PAYLOAD_BYTES,
+    AsyncActionChunkQueue,
     SafetyController,
     image_msg_to_rgb,
     read_frame,
@@ -1149,3 +1150,293 @@ def test_launch_defaults_and_temp_cleanup():
     assert 'repr(v) for v in upper' in launch_text
     assert 'auto_preview:=true is only allowed when mode:=monitor.' in launch_text
     assert 'settings_path.unlink(missing_ok=True)' in launch_text
+    assert "DeclareLaunchArgument('rtc', default_value='false'" in launch_text
+    assert 'rtc:=true cannot be combined with temporal_ensemble_coeff.' in launch_text
+
+
+# ---------------------------------------------------------------------------
+# RTC queue, runner, CLI, and worker helper tests
+# ---------------------------------------------------------------------------
+
+
+def test_async_action_chunk_queue_delay_skip_and_blend():
+    q = AsyncActionChunkQueue()
+    assert q.remaining() == 0
+    assert q.pop() is None
+    assert q.cursor == 0
+
+    chunk1 = np.tile(np.arange(10, dtype=np.float64)[:, None], (1, 7))
+    info1 = q.merge(1, chunk1, real_delay=0, blend_steps=4)
+    assert info1 == {
+        'skipped_steps': 0,
+        'delay_clamped': False,
+        'blended_steps': 0,
+        'remaining': 10,
+    }
+    assert q.chunk_id == 1
+    assert q.index == 0
+
+    # Pop 3 steps (indices 0, 1, 2). Remaining old tail starts at value 3.
+    for expected in (0.0, 1.0, 2.0):
+        act = q.pop()
+        assert act is not None and np.allclose(act, expected)
+    assert q.cursor == 3
+    assert q.index == 3
+    assert q.remaining() == 7
+
+    # New chunk arrives with real_delay=2 -> skip first 2 rows (100, 101), candidate starts at 102.
+    # Cross-fade blend_steps=3 over old_tail=[3,4,5] and new=[102,103,104].
+    chunk2 = np.tile((np.arange(8, dtype=np.float64) + 100.0)[:, None], (1, 7))
+    info2 = q.merge(2, chunk2, real_delay=2, blend_steps=3)
+    assert info2 == {
+        'skipped_steps': 2,
+        'delay_clamped': False,
+        'blended_steps': 3,
+        'remaining': 6,
+    }
+    assert q.chunk_id == 2
+    assert q.index == 0
+
+    expected_blend = [
+        0.75 * 3.0 + 0.25 * 102.0,
+        0.50 * 4.0 + 0.50 * 103.0,
+        0.25 * 5.0 + 0.75 * 104.0,
+        105.0,
+        106.0,
+        107.0,
+    ]
+    for exp in expected_blend:
+        act = q.pop()
+        assert act is not None and np.allclose(act, exp)
+    assert q.remaining() == 0
+
+    # Clamping when real_delay >= T keeps final action rather than emptying the queue.
+    chunk3 = np.tile(np.array([[1.0], [2.0], [3.0]], dtype=np.float64), (1, 7))
+    info3 = q.merge(3, chunk3, real_delay=5, blend_steps=0)
+    assert info3['skipped_steps'] == 2
+    assert info3['delay_clamped'] is True
+    assert info3['remaining'] == 1
+    assert np.allclose(q.pop(), 3.0)
+
+    # Validation guards
+    with pytest.raises(ValueError):
+        q.merge(4, np.zeros((2, 6)), real_delay=0)
+    with pytest.raises(ValueError):
+        q.merge(4, np.full((2, 7), np.nan), real_delay=0)
+    with pytest.raises(ValueError):
+        q.merge(4, np.zeros((2, 7)), real_delay=-1)
+    with pytest.raises(ValueError):
+        q.merge(4, np.zeros((2, 7)), real_delay=0, blend_steps=-1)
+
+    q.clear()
+    assert q.remaining() == 0
+    assert q.cursor == 0
+    assert q.chunk_id is None
+    assert q.index == 0
+
+
+def test_runner_rtc_async_prefetch_delay_skip_history_and_hold_discard(capsys):
+    enum_cls = types.SimpleNamespace(RELIABLE='reliable', BEST_EFFORT='best_effort', VOLATILE='volatile')
+    node_cls = _create_runner_node_class(
+        _FakeNodeBase,
+        lambda **kw: kw,
+        enum_cls,
+        enum_cls,
+        _FakeTime,
+        _FakeMsg,
+        _FakeMsg,
+        _FakeMsg,
+        _FakeMsg,
+    )
+    args = types.SimpleNamespace(
+        image_qos='reliable',
+        tactile_qos='best_effort',
+        joint_topic='/joint_states',
+        command_topic='/vla_joint_controller/commands',
+        target_topic='/vla/target_joint_states',
+        publish_hz=50.0,
+        fps=20.0,
+        max_stream_age_ms=250.0,
+        infer_timeout_s=1.0,
+        dry_run=False,
+        auto_preview=False,
+        rtc=True,
+        rtc_execution_horizon=10,
+        rtc_prefetch_steps=3,
+        rtc_blend_steps=2,
+    )
+    lower, upper = _default_limits()
+    safety = SafetyController(lower, upper)
+    worker = _FakeWorker()
+    captured_calls: list[dict[str, Any]] = []
+    infer_started = threading.Event()
+    allow_infer_finish = threading.Event()
+    call_idx = {'n': 0}
+
+    def fake_predict_chunk(
+        frames,
+        *,
+        prev_chunk_id=None,
+        prev_chunk_index=0,
+        inference_delay=0,
+        execution_horizon=None,
+    ):
+        call_idx['n'] += 1
+        n = call_idx['n']
+        captured_calls.append(
+            {
+                'n': n,
+                'frame_qpos': [q.copy() for q, _ in frames],
+                'prev_chunk_id': prev_chunk_id,
+                'prev_chunk_index': prev_chunk_index,
+                'inference_delay': inference_delay,
+                'execution_horizon': execution_horizon,
+            }
+        )
+        if n == 2:
+            infer_started.set()
+            allow_infer_finish.wait(timeout=2.0)
+        base = 0.01 * n
+        chunk = np.zeros((6, 7), dtype=np.float64)
+        for i in range(6):
+            chunk[i, 0] = base + 0.002 * i
+        return n, chunk, 120.0, False
+
+    worker.predict_chunk = fake_predict_chunk
+    node = node_cls(
+        args,
+        worker,
+        safety,
+        [('cam_ext', '/cam_ext')],
+        [],
+        {},
+        init_info={'n_obs_steps': 2, 'rtc_guided': False},
+    )
+    now = time.monotonic()
+    node.latest_images['cam_ext'] = (np.zeros((8, 8, 3), dtype=np.uint8), now)
+    node.latest_qpos = (np.zeros(7, dtype=np.float64), now)
+
+    ok, _ = node.set_armed(True)
+    assert ok is True
+
+    # Tick 1: empty queue -> launches chunk 1 with 1 frame.
+    node._on_infer_timer()
+    deadline = time.monotonic() + 2.0
+    while node.rtc_chunk_count < 1 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert node.rtc_chunk_count == 1
+    assert len(captured_calls[0]['frame_qpos']) == 1
+    # Immediate pop on empty merge leaves 5 actions in queue.
+    assert node.chunk_queue.remaining() == 5
+
+    # Tick 2: update qpos -> obs_history now has 2 chronological frames [0.0, 0.05].
+    now = time.monotonic()
+    node.latest_images['cam_ext'] = (np.zeros((8, 8, 3), dtype=np.uint8), now)
+    q2 = np.zeros(7, dtype=np.float64)
+    q2[0] = 0.05
+    node.latest_qpos = (q2, now)
+    node._on_infer_timer()  # pops -> 4 left (> prefetch_steps=3)
+    assert node.chunk_queue.remaining() == 4
+    assert node.infer_inflight is False
+
+    # Tick 3: update qpos to 0.10 -> obs_history holds [0.05, 0.10]; pops -> 3 left (<= prefetch_steps=3).
+    now = time.monotonic()
+    node.latest_images['cam_ext'] = (np.zeros((8, 8, 3), dtype=np.uint8), now)
+    q3 = np.zeros(7, dtype=np.float64)
+    q3[0] = 0.10
+    node.latest_qpos = (q3, now)
+    node._on_infer_timer()
+    assert infer_started.wait(timeout=1.0)
+    assert len(captured_calls[1]['frame_qpos']) == 2
+    assert captured_calls[1]['frame_qpos'][0][0] == pytest.approx(0.05)
+    assert captured_calls[1]['frame_qpos'][1][0] == pytest.approx(0.10)
+    assert captured_calls[1]['prev_chunk_id'] == 1
+
+    # While chunk 2 is inflight, tick 4 keeps popping smoothly without blocking!
+    prev_cursor = node.chunk_queue.cursor
+    node._on_infer_timer()
+    assert node.chunk_queue.cursor == prev_cursor + 1
+    assert node.chunk_queue.remaining() == 2
+
+    # Finish chunk 2 -> real_delay should be 1, skipped=1, blended=2.
+    allow_infer_finish.set()
+    deadline = time.monotonic() + 2.0
+    while node.rtc_chunk_count < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert node.rtc_chunk_count == 2
+    assert node.rtc_last_delay_steps == 1
+    assert node.rtc_last_skipped_steps == 1
+    assert node.rtc_last_blended_steps == 2
+
+    # HOLD clears queue/history and discards any stale inflight chunk.
+    stale_epoch = node._arm_epoch
+    node.set_armed(False, reason='test_hold')
+    assert node.chunk_queue.remaining() == 0
+    assert len(node.obs_history) == 0
+    node._run_chunk_infer_once(
+        [(np.zeros(7), {'observation.images.cam_ext': np.zeros((8, 8, 3), dtype=np.uint8)})],
+        stale_epoch,
+        0,
+        None,
+        0,
+        0,
+    )
+    assert node.chunk_queue.remaining() == 0
+
+    node.print_status()
+    out = capsys.readouterr().out
+    assert '[RTC]' in out
+    assert 'chunks=3' in out or 'delay=1' in out
+
+
+def test_rtc_cli_and_worker_option_validation(tmp_path: Path):
+    ckpt = tmp_path / 'ckpt_rtc'
+    ckpt.mkdir()
+    for name in policy_common.REQUIRED_CHECKPOINT_FILES:
+        (ckpt / name).write_text('{}', encoding='utf-8')
+
+    parser = build_parser()
+    defaults = parser.parse_args(['--checkpoint', str(ckpt)])
+    assert defaults.rtc is False
+    assert defaults.rtc_execution_horizon == 10
+    assert defaults.rtc_max_guidance_weight == pytest.approx(10.0)
+    assert defaults.rtc_prefetch_steps == 0
+    assert defaults.rtc_blend_steps == 4
+    _validate_args(defaults)
+
+    rtc_args = parser.parse_args(['--checkpoint', str(ckpt), '--rtc', '--rtc-blend-steps', '6'])
+    assert rtc_args.rtc is True
+    assert rtc_args.rtc_blend_steps == 6
+    _validate_args(rtc_args)
+
+    conflict = parser.parse_args(
+        ['--checkpoint', str(ckpt), '--rtc', '--temporal-ensemble-coeff', '0.01']
+    )
+    with pytest.raises(ValueError, match='temporal-ensemble-coeff'):
+        _validate_args(conflict)
+
+    bad_horizon = parser.parse_args(['--checkpoint', str(ckpt), '--rtc', '--rtc-execution-horizon', '0'])
+    with pytest.raises(ValueError):
+        _validate_args(bad_horizon)
+
+    bad_weight = parser.parse_args(['--checkpoint', str(ckpt), '--rtc', '--rtc-max-guidance-weight', '0'])
+    with pytest.raises(ValueError):
+        _validate_args(bad_weight)
+
+    smol_cfg = types.SimpleNamespace(type='smolvla')
+    diff_cfg = types.SimpleNamespace(type='diffusion')
+    dit_cfg = types.SimpleNamespace(type='multi_task_dit')
+    assert policy_worker._validate_and_apply_rtc_options(smol_cfg, False, 10, 10.0, 0.01) == (False, False)
+    assert policy_worker._validate_and_apply_rtc_options(smol_cfg, True, 10, 10.0, None) == (True, True)
+    assert policy_worker._validate_and_apply_rtc_options(diff_cfg, True, 10, 10.0, None) == (True, False)
+    assert policy_worker._validate_and_apply_rtc_options(dit_cfg, True, 10, 10.0, None) == (True, False)
+    with pytest.raises(ValueError, match='temporal_ensemble_coeff'):
+        policy_worker._validate_and_apply_rtc_options(smol_cfg, True, 10, 10.0, 0.01)
+    with pytest.raises(ValueError):
+        policy_worker._validate_and_apply_rtc_options(smol_cfg, True, 0, 10.0, None)
+    with pytest.raises(ValueError):
+        policy_worker._validate_and_apply_rtc_options(smol_cfg, True, True, 10.0, None)
+    with pytest.raises(ValueError):
+        policy_worker._validate_and_apply_rtc_options(smol_cfg, True, 10, 0.0, None)
+    with pytest.raises(ValueError):
+        policy_worker._validate_and_apply_rtc_options(smol_cfg, True, 10, True, None)

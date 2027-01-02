@@ -9,6 +9,7 @@ for binary IPC and redirected to stderr (fd 2) before importing ``torch`` or
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import json
 import math
 import os
@@ -28,6 +29,7 @@ from policy_common import JOINT_NAMES, read_frame, validate_checkpoint_dir, writ
 _LANGUAGE_POLICIES = frozenset({'smolvla', 'multi_task_dit', 'xvla'})
 _SUBSET_IMAGE_KEY_POLICIES = frozenset({'smolvla', 'xvla'})
 _NO_DEFAULT_AMP_POLICIES = frozenset({'smolvla', 'xvla'})
+_GUIDED_RTC_POLICIES = frozenset({'smolvla'})
 
 
 def _log(msg: str) -> None:
@@ -129,6 +131,34 @@ def _validate_and_apply_init_options(
         cfg.n_action_steps = steps
 
 
+def _validate_and_apply_rtc_options(
+    cfg: Any,
+    rtc_enabled: Any,
+    rtc_execution_horizon: Any,
+    rtc_max_guidance_weight: Any,
+    te_coeff: Any,
+) -> tuple[bool, bool]:
+    """Validate RTC settings and return ``(rtc_enabled, rtc_guided)``."""
+    if not rtc_enabled:
+        return False, False
+    if te_coeff is not None:
+        raise ValueError('rtc_enabled không thể dùng cùng temporal_ensemble_coeff')
+    if not _is_strict_int(rtc_execution_horizon) or int(rtc_execution_horizon) < 1:
+        raise ValueError(
+            f'rtc_execution_horizon must be a positive integer, got {rtc_execution_horizon!r}'
+        )
+    if isinstance(rtc_max_guidance_weight, bool):
+        raise ValueError(
+            f'rtc_max_guidance_weight must be finite and > 0, got {rtc_max_guidance_weight!r}'
+        )
+    guidance_w = float(rtc_max_guidance_weight)
+    if not math.isfinite(guidance_w) or guidance_w <= 0.0:
+        raise ValueError(
+            f'rtc_max_guidance_weight must be finite and > 0, got {rtc_max_guidance_weight!r}'
+        )
+    return True, (getattr(cfg, 'type', None) in _GUIDED_RTC_POLICIES)
+
+
 def _inspect_preprocessor_rename(ckpt_dir: Path) -> tuple[bool, dict[str, str]]:
     """Return ``(has_rename_processor, baked_rename_map)`` from ``policy_preprocessor.json``."""
     pre_path = Path(ckpt_dir) / 'policy_preprocessor.json'
@@ -200,10 +230,18 @@ def main() -> int:
 
     # Lazy imports after stdout redirection.
     import torch
-    from lerobot.common.control_utils import predict_action
+    from lerobot.common.control_utils import (
+        policy_output_to_transition,
+        predict_action,
+        prepare_observation_for_inference,
+        transition_to_policy_action,
+    )
     from lerobot.configs.policies import PreTrainedConfig
     from lerobot.configs.types import FeatureType
     from lerobot.policies.factory import get_policy_class, make_pre_post_processors
+    from lerobot.policies.rtc.configuration_rtc import RTCConfig
+    from lerobot.policies.utils import populate_queues
+    from lerobot.utils.constants import ACTION, OBS_IMAGES
 
     state: dict[str, Any] = {
         'policy': None,
@@ -218,7 +256,74 @@ def main() -> int:
         'has_rename_processor': False,
         'expected_image_keys': [],
         'last_empty_task_warn': 0.0,
+        'rtc_enabled': False,
+        'rtc_guided': False,
+        'rtc_execution_horizon': 10,
+        'n_obs_steps': 1,
+        'next_chunk_id': 1,
+        'last_raw_chunk_id': None,
+        'last_raw_chunk': None,
     }
+
+    def _build_observation(
+        qpos_raw: Any,
+        blobs_meta: list[dict[str, Any]],
+        payloads: list[bytes],
+        req_rename: Any,
+    ) -> dict[str, np.ndarray]:
+        qpos = np.asarray(qpos_raw, dtype=np.float32)
+        if qpos.shape != (len(JOINT_NAMES),) or not np.isfinite(qpos).all():
+            raise ValueError(f'Invalid qpos in request: shape={qpos.shape}')
+        if len(blobs_meta) != len(payloads):
+            raise ValueError(
+                f'Request blob count mismatch: {len(blobs_meta)} != {len(payloads)}'
+            )
+
+        observation: dict[str, np.ndarray] = {'observation.state': qpos}
+        for meta, blob in zip(blobs_meta, payloads):
+            key, arr = _decode_image_blob(meta, blob)
+            observation[key] = arr
+
+        if state['has_rename_processor']:
+            if req_rename is not None:
+                parsed_req = {str(k): str(v) for k, v in dict(req_rename).items()}
+                if parsed_req != state['rename_map']:
+                    raise ValueError(
+                        'Per-request rename_map override is not supported when the checkpoint '
+                        'contains rename_observations_processor; pass rename_map in op="init".'
+                    )
+            eff_map = state['effective_rename_map']
+            post_image_keys = {
+                eff_map.get(k, k) for k in observation if k != 'observation.state'
+            }
+            _validate_image_keys(
+                post_image_keys,
+                state['expected_image_keys'],
+                allow_subset=(state['policy_type'] in _SUBSET_IMAGE_KEY_POLICIES),
+            )
+        else:
+            active_map = (
+                state['rename_map']
+                if req_rename is None
+                else {str(k): str(v) for k, v in dict(req_rename).items()}
+            )
+            observation = _apply_rename_map(observation, active_map)
+            _validate_image_keys(
+                {k for k in observation if k != 'observation.state'},
+                state['expected_image_keys'],
+                allow_subset=(state['policy_type'] in _SUBSET_IMAGE_KEY_POLICIES),
+            )
+        return observation
+
+    def _resolve_active_task(req: dict[str, Any]) -> str:
+        task = req.get('task')
+        active_task = state['task'] if task is None else str(task)
+        if state['policy_type'] in _LANGUAGE_POLICIES and not active_task.strip():
+            now = time.monotonic()
+            if now - state['last_empty_task_warn'] >= 5.0:
+                _log(f"[worker] CẢNH BÁO: {state['policy_type']} predict với task rỗng!")
+                state['last_empty_task_warn'] = now
+        return active_task
 
     def handle_init(req: dict[str, Any]) -> dict[str, Any]:
         ckpt = validate_checkpoint_dir(req['checkpoint'])
@@ -226,14 +331,33 @@ def main() -> int:
         device = _select_device(torch, req.get('device', 'cuda'))
         cfg.device = str(device)
 
+        te_coeff = req.get('temporal_ensemble_coeff')
         _validate_and_apply_init_options(
             cfg,
-            req.get('temporal_ensemble_coeff'),
+            te_coeff,
             req.get('n_action_steps'),
         )
+        rtc_exec_horizon = req.get('rtc_execution_horizon', 10)
+        rtc_max_guidance = req.get('rtc_max_guidance_weight', 10.0)
+        rtc_enabled, rtc_guided = _validate_and_apply_rtc_options(
+            cfg,
+            bool(req.get('rtc_enabled', False)),
+            rtc_exec_horizon,
+            rtc_max_guidance,
+            te_coeff,
+        )
+        if rtc_guided:
+            cfg.rtc_config = RTCConfig(
+                enabled=True,
+                mode='guided',
+                execution_horizon=int(rtc_exec_horizon),
+                max_guidance_weight=float(rtc_max_guidance),
+            )
 
         policy_cls = get_policy_class(cfg.type)
         policy = policy_cls.from_pretrained(str(ckpt), config=cfg, local_files_only=True)
+        if rtc_guided and getattr(policy, 'rtc_processor', None) is None and hasattr(policy, 'init_rtc_processor'):
+            policy.init_rtc_processor()
         policy.to(device)
         policy.eval()
         policy.reset()
@@ -278,22 +402,43 @@ def main() -> int:
                     if dst in warmup_obs and dst not in inv_map:
                         inv_map[dst] = src
                 warmup_obs = {inv_map.get(k, k): v for k, v in warmup_obs.items()}
-            warmup_out = predict_action(
-                warmup_obs,
-                policy,
-                device,
-                warmup_pre,
-                postprocessor,
-                use_amp=use_amp,
-                task=task or None,
-            )
+            if rtc_guided:
+                with (
+                    torch.no_grad(),
+                    torch.autocast(device_type=device.type)
+                    if device.type == 'cuda' and use_amp
+                    else nullcontext(),
+                ):
+                    prepared = prepare_observation_for_inference(
+                        dict(warmup_obs), device, task or None, None
+                    )
+                    batch = warmup_pre(prepared)
+                    if ACTION in batch:
+                        batch = dict(batch)
+                        batch.pop(ACTION)
+                    raw_chunk = policy.predict_action_chunk(batch)
+                    raw_2d = raw_chunk[0].detach() if raw_chunk.ndim == 3 else raw_chunk.detach()
+                    warmup_out = postprocessor(
+                        transition_to_policy_action(policy_output_to_transition(raw_2d[:1]))
+                    )
+            else:
+                warmup_out = predict_action(
+                    warmup_obs,
+                    policy,
+                    device,
+                    warmup_pre,
+                    postprocessor,
+                    use_amp=use_amp,
+                    task=task or None,
+                )
             warmup_ms = (time.perf_counter() - t0) * 1000.0
             _log(
-                f'Loaded {cfg.type} on {device} (amp={use_amp}, '
-                f'warmup={warmup_ms:.1f}ms, out_shape={tuple(warmup_out.shape)})'
+                f'Loaded {cfg.type} on {device} (amp={use_amp}, rtc={rtc_enabled}, '
+                f'rtc_guided={rtc_guided}, warmup={warmup_ms:.1f}ms, out_shape={tuple(warmup_out.shape)})'
             )
         policy.reset()
 
+        n_obs_steps = int(getattr(cfg, 'n_obs_steps', 1) or 1)
         state.update(
             {
                 'policy': policy,
@@ -308,6 +453,13 @@ def main() -> int:
                 'has_rename_processor': has_rename_proc,
                 'expected_image_keys': expected_image_keys,
                 'last_empty_task_warn': 0.0,
+                'rtc_enabled': rtc_enabled,
+                'rtc_guided': rtc_guided,
+                'rtc_execution_horizon': int(rtc_exec_horizon),
+                'n_obs_steps': n_obs_steps,
+                'next_chunk_id': 1,
+                'last_raw_chunk_id': None,
+                'last_raw_chunk': None,
             }
         )
         return {
@@ -317,7 +469,10 @@ def main() -> int:
             'chunk_size': getattr(cfg, 'chunk_size', None),
             'horizon': getattr(cfg, 'horizon', None),
             'n_action_steps': getattr(cfg, 'n_action_steps', None),
+            'n_obs_steps': n_obs_steps,
             'temporal_ensemble_coeff': getattr(cfg, 'temporal_ensemble_coeff', None),
+            'rtc_enabled': rtc_enabled,
+            'rtc_guided': rtc_guided,
             'expected_image_keys': expected_image_keys,
         }
 
@@ -325,58 +480,12 @@ def main() -> int:
         policy = state['policy']
         if policy is None:
             raise RuntimeError('Worker not initialized; call op="init" first')
-        qpos = np.asarray(req['qpos'], dtype=np.float32)
-        if qpos.shape != (len(JOINT_NAMES),) or not np.isfinite(qpos).all():
-            raise ValueError(f'Invalid qpos in predict request: shape={qpos.shape}')
-
-        observation: dict[str, np.ndarray] = {'observation.state': qpos}
-        blobs_meta = req.get('blobs', [])
-        if len(blobs_meta) != len(payloads):
-            raise ValueError(
-                f'Predict request blob count mismatch: {len(blobs_meta)} != {len(payloads)}'
-            )
-        for meta, blob in zip(blobs_meta, payloads):
-            key, arr = _decode_image_blob(meta, blob)
-            observation[key] = arr
-
-        req_rename = req.get('rename_map')
-        if state['has_rename_processor']:
-            if req_rename is not None:
-                parsed_req = {str(k): str(v) for k, v in dict(req_rename).items()}
-                if parsed_req != state['rename_map']:
-                    raise ValueError(
-                        'Per-request rename_map override is not supported when the checkpoint '
-                        'contains rename_observations_processor; pass rename_map in op="init".'
-                    )
-            eff_map = state['effective_rename_map']
-            post_image_keys = {
-                eff_map.get(k, k) for k in observation if k != 'observation.state'
-            }
-            _validate_image_keys(
-                post_image_keys,
-                state['expected_image_keys'],
-                allow_subset=(state['policy_type'] in _SUBSET_IMAGE_KEY_POLICIES),
-            )
-        else:
-            active_map = (
-                state['rename_map']
-                if req_rename is None
-                else {str(k): str(v) for k, v in dict(req_rename).items()}
-            )
-            observation = _apply_rename_map(observation, active_map)
-            _validate_image_keys(
-                {k for k in observation if k != 'observation.state'},
-                state['expected_image_keys'],
-                allow_subset=(state['policy_type'] in _SUBSET_IMAGE_KEY_POLICIES),
-            )
-
-        task = req.get('task')
-        active_task = state['task'] if task is None else str(task)
-        if state['policy_type'] in _LANGUAGE_POLICIES and not active_task.strip():
-            now = time.monotonic()
-            if now - state['last_empty_task_warn'] >= 5.0:
-                _log(f"[worker] CẢNH BÁO: {state['policy_type']} predict với task rỗng!")
-                state['last_empty_task_warn'] = now
+        if state['rtc_guided']:
+            raise ValueError('Guided RTC mode requires op="predict_chunk" instead of op="predict".')
+        observation = _build_observation(
+            req['qpos'], req.get('blobs', []), payloads, req.get('rename_map')
+        )
+        active_task = _resolve_active_task(req)
 
         t0 = time.perf_counter()
         action_tensor = predict_action(
@@ -392,11 +501,158 @@ def main() -> int:
         action_list = _extract_action_list(action_tensor, torch)
         return {'ok': True, 'action': action_list, 'infer_ms': infer_ms}
 
+    def handle_predict_chunk(req: dict[str, Any], payloads: list[bytes]) -> dict[str, Any]:
+        policy = state['policy']
+        if policy is None:
+            raise RuntimeError('Worker not initialized; call op="init" first')
+
+        blobs_meta = req.get('blobs', [])
+        req_rename = req.get('rename_map')
+        frames_meta = req.get('frames')
+        observations: list[dict[str, np.ndarray]] = []
+        if frames_meta is not None:
+            if not isinstance(frames_meta, list) or len(frames_meta) < 1:
+                raise ValueError('frames must be a non-empty list in predict_chunk request')
+            offset = 0
+            for idx, frame in enumerate(frames_meta):
+                if not isinstance(frame, dict):
+                    raise ValueError(f'frames[{idx}] must be a dict')
+                blob_count = int(frame.get('blob_count', 0))
+                if blob_count < 0 or offset + blob_count > len(blobs_meta):
+                    raise ValueError(f'frames[{idx}] has invalid blob_count={blob_count}')
+                observations.append(
+                    _build_observation(
+                        frame['qpos'],
+                        blobs_meta[offset : offset + blob_count],
+                        payloads[offset : offset + blob_count],
+                        req_rename,
+                    )
+                )
+                offset += blob_count
+            if offset != len(blobs_meta) or offset != len(payloads):
+                raise ValueError(
+                    f'frames blob count sum {offset} != total blobs {len(blobs_meta)}/{len(payloads)}'
+                )
+        else:
+            observations.append(_build_observation(req['qpos'], blobs_meta, payloads, req_rename))
+
+        active_task = _resolve_active_task(req)
+        device = state['device']
+        preprocessor = state['preprocessor']
+        postprocessor = state['postprocessor']
+        policy_type = state['policy_type']
+        rtc_guided_used = False
+
+        t0 = time.perf_counter()
+        # Use torch.no_grad() (NOT torch.inference_mode()) so SmolVLA RTCProcessor
+        # can run torch.enable_grad() + torch.autograd.grad() internally.
+        with (
+            torch.no_grad(),
+            torch.autocast(device_type=device.type)
+            if device.type == 'cuda' and state['use_amp']
+            else nullcontext(),
+        ):
+            batches: list[dict[str, Any]] = []
+            for obs in observations:
+                prepared = prepare_observation_for_inference(
+                    dict(obs), device, active_task or None, None
+                )
+                batch = preprocessor(prepared)
+                if ACTION in batch:
+                    batch = dict(batch)
+                    batch.pop(ACTION)
+                batches.append(batch)
+
+            if policy_type == 'smolvla':
+                last_batch = batches[-1]
+                rtc_kwargs: dict[str, Any] = {}
+                if state['rtc_guided']:
+                    prev_id = req.get('prev_chunk_id')
+                    prev_idx = int(req.get('prev_chunk_index', 0) or 0)
+                    prev_raw = state['last_raw_chunk']
+                    if (
+                        prev_id is not None
+                        and prev_id == state['last_raw_chunk_id']
+                        and prev_raw is not None
+                        and 0 <= prev_idx < int(prev_raw.shape[0])
+                    ):
+                        leftover = prev_raw[prev_idx:]
+                        inf_delay = int(req.get('inference_delay', 0) or 0)
+                        inf_delay = max(0, min(inf_delay, int(leftover.shape[0])))
+                        exec_h = int(
+                            req.get('execution_horizon', state['rtc_execution_horizon'])
+                            or state['rtc_execution_horizon']
+                        )
+                        rtc_kwargs = {
+                            'prev_chunk_left_over': leftover,
+                            'inference_delay': inf_delay,
+                            'execution_horizon': exec_h,
+                        }
+                        rtc_guided_used = True
+                raw_chunk = policy.predict_action_chunk(last_batch, **rtc_kwargs)
+            elif policy_type in ('diffusion', 'multi_task_dit'):
+                policy.reset()
+                last_batch = batches[-1]
+                for batch in batches:
+                    if policy_type == 'diffusion':
+                        if getattr(policy.config, 'image_features', None):
+                            batch = dict(batch)
+                            batch[OBS_IMAGES] = torch.stack(
+                                [batch[k] for k in policy.config.image_features], dim=-4
+                            )
+                    elif hasattr(policy, '_prepare_batch'):
+                        batch = policy._prepare_batch(batch)
+                    policy._queues = populate_queues(
+                        policy._queues, batch, exclude_keys=[ACTION]
+                    )
+                    last_batch = batch
+                raw_chunk = policy.predict_action_chunk(last_batch)
+            else:
+                raw_chunk = policy.predict_action_chunk(batches[-1])
+
+            if raw_chunk.ndim == 3:
+                raw_2d = raw_chunk[0].detach()
+            elif raw_chunk.ndim == 2:
+                raw_2d = raw_chunk.detach()
+            else:
+                raise ValueError(f'Unexpected chunk shape from {policy_type}: {tuple(raw_chunk.shape)}')
+
+            n_act = min(
+                int(getattr(policy.config, 'n_action_steps', raw_2d.shape[0]) or raw_2d.shape[0]),
+                int(raw_2d.shape[0]),
+            )
+            if n_act < 1:
+                raise ValueError(f'Empty action chunk returned by {policy_type}: {tuple(raw_2d.shape)}')
+
+            actions_out: list[list[float]] = []
+            for idx in range(n_act):
+                step_action = transition_to_policy_action(
+                    policy_output_to_transition(raw_2d[idx : idx + 1])
+                )
+                post_action = postprocessor(step_action)
+                actions_out.append(_extract_action_list(post_action, torch))
+
+        infer_ms = (time.perf_counter() - t0) * 1000.0
+        chunk_id = int(state['next_chunk_id'])
+        state['next_chunk_id'] = chunk_id + 1
+        if state['rtc_guided']:
+            state['last_raw_chunk_id'] = chunk_id
+            state['last_raw_chunk'] = raw_2d.detach().clone()
+        return {
+            'ok': True,
+            'chunk_id': chunk_id,
+            'actions': actions_out,
+            'infer_ms': infer_ms,
+            'rtc_guided': rtc_guided_used,
+        }
+
     def handle_reset() -> dict[str, Any]:
         policy = state['policy']
         if policy is None:
             raise RuntimeError('Worker not initialized; call op="init" first')
         policy.reset()
+        state['last_raw_chunk_id'] = None
+        state['last_raw_chunk'] = None
         return {'ok': True}
 
     try:
@@ -411,6 +667,8 @@ def main() -> int:
                     reply = handle_init(req)
                 elif op == 'predict':
                     reply = handle_predict(req, payloads)
+                elif op == 'predict_chunk':
+                    reply = handle_predict_chunk(req, payloads)
                 elif op == 'reset':
                     reply = handle_reset()
                 elif op == 'shutdown':
