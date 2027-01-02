@@ -1057,6 +1057,24 @@ def test_policy_worker_validation_helpers(tmp_path: Path):
             {'img_a', 'unknown'}, ['img_a', 'img_b', 'img_c'], allow_subset=True
         )
 
+    # _build_warmup_observation uses len(JOINT_NAMES) (7) for observation.state even when
+    # pretrained VLA config.json inherits shape (6,) (SmolVLA) or (8,) (X-VLA).
+    ft_enum = types.SimpleNamespace(VISUAL='visual', STATE='state')
+    for inherited_dim in (6, 8):
+        vla_cfg = types.SimpleNamespace(
+            input_features={
+                'observation.state': types.SimpleNamespace(type=ft_enum.STATE, shape=(inherited_dim,)),
+                'observation.aux_state': types.SimpleNamespace(type=ft_enum.STATE, shape=(3,)),
+                'observation.images.camera1': types.SimpleNamespace(type=ft_enum.VISUAL, shape=(3, 256, 256)),
+            }
+        )
+        warm = policy_worker._build_warmup_observation(vla_cfg, ft_enum)
+        assert warm['observation.state'].shape == (len(JOINT_NAMES),)
+        assert warm['observation.state'].dtype == np.float32
+        assert warm['observation.aux_state'].shape == (3,)
+        assert warm['observation.images.camera1'].shape == (256, 256, 3)
+        assert warm['observation.images.camera1'].dtype == np.uint8
+
 
 # ---------------------------------------------------------------------------
 # CLI parsing & helper tests

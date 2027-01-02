@@ -52,7 +52,8 @@ def _build_warmup_observation(cfg: Any, FeatureType: Any) -> dict[str, np.ndarra
             c, h, w = shape
             obs[key] = np.zeros((h, w, c), dtype=np.uint8)
         elif feature.type == FeatureType.STATE:
-            obs[key] = np.zeros(shape, dtype=np.float32)
+            state_shape = (len(JOINT_NAMES),) if key == 'observation.state' else shape
+            obs[key] = np.zeros(state_shape, dtype=np.float32)
     return obs
 
 
